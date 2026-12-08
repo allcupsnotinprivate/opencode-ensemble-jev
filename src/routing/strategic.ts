@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { type Config, type Tier, type Level } from "../config"
 import { Jev, DecisionError, type Questions } from "../jev/client"
 import { Audit } from "../telemetry"
-import { selectModel } from "./model"
+import { ModelPool } from "./model"
 import { features, baseline, questions, reviewFloor, type Role } from "./policy"
 
 export interface RoutingDecision {
@@ -10,6 +10,7 @@ export interface RoutingDecision {
   trigger: string
   tier: Tier
   model: string
+  previousModel?: string
   confidence?: number
   parallel: boolean
   worktree: boolean
@@ -69,12 +70,15 @@ export class Router {
   errors = 0
   private reserved = 0
   private cache = new Map<string, Cached>()
+  readonly models: ModelPool
   constructor(
     readonly c: Config,
     private jev: Jev,
     readonly audit: Audit,
     readonly available: () => Promise<string[]>,
-  ) {}
+  ) {
+    this.models = new ModelPool(c)
+  }
   async assessment(
     session: string,
     key: string,
@@ -147,7 +151,10 @@ export class Router {
     check(signal)
     const candidates = await this.available()
     check(signal)
-    selectModel(c, candidates, base.tier, t.model) // Before reserving/spending any Decisions budget.
+    this.models.select(candidates, base.tier, {
+      explicit: t.model,
+      scope: session,
+    }) // Before reserving/spending any Decisions budget.
     let policy = { ...base },
       source: RoutingDecision["source"] = "fallback",
       reason = "local-policy",
@@ -216,7 +223,10 @@ export class Router {
       }
     }
     check(signal)
-    const selection = selectModel(c, candidates, policy.tier, t.model)
+    const selection = this.models.select(candidates, policy.tier, {
+      explicit: t.model,
+      scope: session,
+    })
     if (t.model) {
       source = "user"
       reason = "explicit-model"
@@ -248,6 +258,7 @@ export class Router {
       decision_type: "strategic",
       decision: decision.tier,
       selected_model: decision.model,
+      previous_model: selection.previousModel,
       confidence,
       baseline: base.tier,
       fallback_used: source === "fallback",

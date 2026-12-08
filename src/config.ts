@@ -28,6 +28,7 @@ const schema = z.strictObject({
       routeOnFailure: z.boolean().default(true),
       routeOnCompletion: z.boolean().default(true),
       tacticalRouting: z.boolean().default(false),
+      modelRotation: z.enum(["off", "round-robin"]).default("off"),
       minConfidence: z.number().min(0).max(1).default(0.7),
       cooldownSteps: count.default(3),
       maxEscalationsPerTask: count.default(2),

@@ -34,9 +34,16 @@ export class ReviewOutbox {
   }
   async enqueue(item: Review) {
     const key = this.prefix + hash(JSON.stringify([item.sid, item.task]))
-    await this.ctx.storage.set(key, item)
+    // Queue before the first durable write: a transient storage outage must not
+    // discard the only reference to a newly selected review.
     this.queue.set(key, item)
-    await this.send(key, item)
+    this.schedule()
+    try {
+      await this.ctx.storage.set(key, item)
+      await this.send(key, item)
+    } catch {
+      // flush() retries both the durable write and delivery with backoff.
+    }
     this.schedule()
   }
   private send(key: string, item: Review) {
@@ -95,6 +102,11 @@ export class ReviewOutbox {
       }
     for (const [key, item] of this.queue) {
       if (this.closed) break
+      try {
+        await this.ctx.storage.set(key, item)
+      } catch {
+        continue // Do not lose the in-memory retry when storage recovers later.
+      }
       await this.send(key, item)
     }
     if (!this.queue.size && !this.needsScan) this.delay = 1000

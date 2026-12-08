@@ -4,6 +4,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        opencode: ["2.3.2", "2.4.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -14,6 +17,6 @@ jobs:
           node-version: 24
       - run: bun install --frozen-lockfile
       - run: bun run typecheck && bun test
-      - run: npm install --global @opencode/cli@2.3.2
-      - run: bun run e2e --probe && bun run e2e && bun run e2e --decisions && bun run e2e --broken && bun run e2e --invalid
+      - run: npm install --global @opencode/cli@${{ matrix.opencode }}
+      - run: bun run e2e --probe && bun run e2e && bun run e2e --decisions && bun run e2e --broken && bun run e2e --invalid && bun run e2e --rotation && bun run e2e --failover && bun run e2e --failover-404 && bun run e2e --explicit-model-change && bun run e2e --partial-model-change
       - run: npm pack --dry-run

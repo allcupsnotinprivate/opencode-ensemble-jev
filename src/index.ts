@@ -8,6 +8,7 @@ import { Audit } from "./telemetry"
 import { ensemble } from "./ensemble"
 import { roleList } from "./routing/policy"
 import { lifecycle } from "./lifecycle"
+import { ModelRuntime } from "./runtime"
 
 export const createPlugin = (
   makeClient: (options: ConstructorParameters<typeof Jev>[0]) => Jev = (
@@ -58,7 +59,9 @@ export const createPlugin = (
         c.telemetry,
       )
       const r = new Router(c, makeClient(c.jev), audit, available)
-      await ensemble(ctx, r)
+      const runtime = new ModelRuntime(ctx, r)
+      await ensemble(ctx, r, runtime)
+      await runtime.setup()
       const close = await lifecycle(ctx, r)
       const input = z.strictObject({
         description: z.string().min(1).max(20000),
@@ -104,6 +107,7 @@ export const createPlugin = (
           execute: async () => ({
             content: JSON.stringify({
               mode: c.routing.mode,
+              modelRotation: c.routing.modelRotation,
               decisions: audit.assessments,
               assessments: audit.assessments,
               spawned: audit.spawned,
