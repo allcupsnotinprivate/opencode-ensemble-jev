@@ -38,6 +38,8 @@ export class Audit {
       this.assessments++
       if (entry.fallback_used) this.fallbacks++
     }
+    if (entry.decision_type === "model-fallback" && entry.fallback_used)
+      this.fallbacks++
     if (entry.spawn_state === "spawned") this.spawned++
     if (entry.spawn_state === "rejected") this.rejected++
     if (!this.opts.enabled) return

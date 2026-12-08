@@ -187,7 +187,7 @@ export async function lifecycle(ctx: Plugin.Context, r: Router) {
           task: key,
           level,
         })
-        s.queued.add(key) // persisted; the outbox owns retries
+        s.queued.add(key) // queued for durable delivery; the outbox owns retries
       } finally {
         s.reviewing.delete(key)
       }

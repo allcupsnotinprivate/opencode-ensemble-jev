@@ -1,42 +1,49 @@
-# Протокол совместимости — 2026-11-23
+# Compatibility report — 2026-12-08
 
-**Проверено локально:** macOS arm64, Git, OpenCode CLI/Plugin 2.3.2, `@hueyexe/opencode-ensemble@0.21.5`, Bun 1.4.5. В CI описан Linux runner; локальный запуск не является результатом GitHub Actions.
+**Tested locally:** macOS arm64, Git, OpenCode CLI 2.4.0, Plugin SDK 2.3.2, `@hueyexe/opencode-ensemble@0.21.5`, and Bun 1.4.5 (via `npx`). An earlier test matrix ran on OpenCode 2.3.2. The CI workflow targets Linux; the observations below come from local runs, not GitHub Actions.
 
-| Эксперимент | Наблюдаемое свидетельство |
+## What the tests observed
+
+| Scenario | Evidence |
 |---|---|
-| Phase 0 `--probe` | Минимальный V2-плагин заменил `event.input.model` внутри `execute.before` вложенного `tools.team_spawn`. Mock **генеративный** сервер получил `model: "probed"` от реальной дочерней сессии. |
-| Оба плагина, ключ отсутствует | Два spawn без model; endpoint получил `strong` для миграции и `fast` для документации. В JSONL `missing-key`. |
-| `--decisions` | С теми же задачами подменён только транспорт Jev. Endpoint получил **balanced и strong**, отличный от fallback результат. `accepted-tier`, confidence и стоимость записаны в JSONL. |
-| Изоляция и merge | Два checkout в `git worktree list`. Первый агент через реальный `shell` записал файл и закоммитил в своей ветке. До merge у Lead файла нет. `team_status`, `team_results`, `team_shutdown`, `team_merge`; проверено содержимое в основном checkout после merge. |
-| Agent lifecycle | Два ошибочных `team_claim` несуществующей задачи приводят к тактической записи. `team_message` о завершении критичного изменения приводит к отдельному `deep` review и записи инструкции Lead. |
-| `--broken` | Тестовая стратегия worktree бросает ошибку. Ensemble продолжает spawn, но запрос пишущего агента получает текст об отказе и **ни одного инструмента**. |
-| `--invalid` | При невалидном JSON `jev_status` сообщает `invalid-config`, а вложенный `team_spawn` возвращает отказ; нового worktree нет. |
-| Несколько задач | Один дочерний агент завершает две разные задачи на доске. `team_tasks_complete` выдаёт отдельные review по описаниям документации и миграции; отчёт по исходному назначению обрабатывается отдельно. |
+| Code Mode (`--probe`) | A minimal V2 plugin changed `event.input.model` in `execute.before` for a nested `tools.team_spawn` call. The generation endpoint received `model: "probed"` from the real child session. |
+| Both plugins, no Jev key | Neither spawn specified a model. The endpoint received `strong` for a migration and `fast` for documentation. The JSONL audit recorded `missing-key`. |
+| Injected Decisions response (`--decisions`) | With the same tasks and only the Jev transport replaced, the endpoint received `balanced` and `strong` instead. The audit recorded `accepted-tier`, confidence, and cost. |
+| Isolation and merge | `git worktree list` showed two teammate checkouts. The first teammate used the real `shell` tool to write and commit a file on its branch. The lead checkout had no such file before merge. The fixture called `team_status`, `team_results`, `team_shutdown`, and `team_merge`, then checked the merged contents. |
+| Failure advice and completion review | Two `team_claim` calls for a nonexistent task produced a tactical audit record. A completion report via `team_message` for a high-risk change produced a separate `deep` review recommendation and an instruction for the lead. |
+| Worktree creation fails (`--broken`) | The worktree fixture threw an error. Ensemble continued the spawn, but the writer's request contained the isolation failure message and no tools. |
+| Invalid configuration (`--invalid`) | With invalid JSON, `jev_status` reported `invalid-config`, the nested `team_spawn` was rejected, and Git showed no new worktree. |
+| Multiple tasks in one session | One child completed two board tasks. `team_tasks_complete` produced separate review recommendations based on the documentation and migration descriptions. The report for the original assignment was handled separately. |
+| Rotation (`--rotation`) | Two documentation spawns shared the fast pool. Requests reached `fast` and then `fast-b`, matching the strategic audit records. |
+| Runtime failover (`--failover`, `--failover-404`) | The first primary request to `fast` returned `503` or `404`. The retry and later requests went to `fast-b`. The audit recorded `model-fallback`; the count stayed at two accepted spawns and two teammate worktrees. |
+| Explicit change after failover | After `fast` switched to `fast-b`, the lead sent a message with `team_message.model` set to `fixture/fast`. Later generations used `fast`; there was no second failover. |
+| Model change without a message | In the same scenario, `model: "fixture/balanced"`, `text: ""`, and `force: true` returned Ensemble's model-update confirmation. The endpoint received no requests for `balanced`: the change did not wake the teammate. |
+| Approval fails after a model update (`--partial-model-change`) | Ensemble accepted `fixture/fast` and then rejected `approve` because the recipient had no plan pending. The next ordinary message still used `fast`; the router did not restore `fast-b`. |
 
-В тестах используются локальные генеративные модели: они выдают сценарий вызовов, но не выполняют инструменты и не управляют Git. Вызовы, дочерние сессии, permissions, смена каталога и merge выполняются настоящими OpenCode и Ensemble.
+The local generation endpoints return scripted tool calls. OpenCode and Ensemble execute the tools and handle child sessions, permissions, directory changes, and Git merges.
 
-После повторного ревью проверены адресные инструкции в запросе Lead, восстановление очереди без нового шага исполнителя, независимая отмена подписчиков кеша и отказ до вызова Decisions при пустом каталоге. Усиленная валидация распределений также прошла отдельный smoke с реальным OpenRouter. Команды для проверки текущего состояния приведены в README.
+Additional checks covered task-specific review instructions in the lead's request, queue recovery without another worker turn, independent cancellation for callers sharing a cached assessment, and rejection before a Decisions call when the catalog is empty. The stricter response-distribution validation also passed a separate live OpenRouter smoke test. See the [verification commands](../README.md#verification-and-development).
 
-**Важная деталь:** созданный worktree сам по себе не доказывает изоляцию сессии. На проверенной связке встречался старт в директории родителя. При совпадении директорий берём назначенный Ensemble абсолютный путь из session permissions, проверяем `realpath` и инвентарь обычного Git и ставим `ctx.session.move` перед первой задачей. Перед dispatch дополнительно проверяются location плагина и сессии. Если Worktree не создан, применяется deny на инструменты. Это интеграционный контракт с указанной версией Ensemble; после обновления повторите все пять запусков.
+**Why check the effective directory?** On the tested versions, a child could start in the parent's directory even after Git created its worktree. When the directories match, the router takes the absolute checkout path from the permissions Ensemble assigned, resolves it with `realpath`, checks it against Git's worktree list, and calls `ctx.session.move` before the first task. It checks the plugin and session locations again before tool dispatch. If the worktree was not created, the writer gets no tools. Rerun the end-to-end matrix after upgrading Ensemble: this behavior depends on its integration with the host.
 
-## Источники
+## Sources
 
-- [OpenCode server hooks/tools](https://opencode.ai/docs/build/plugins/server), [формат пакетов](https://opencode.ai/docs/build/plugins), [порядок загрузки](https://opencode.ai/docs/plugins), [model refs](https://opencode.ai/docs/models/). В pinned SDK `model.list()` возвращает envelope `.data`, несмотря на отличающиеся примеры документации.
-- [Ensemble, исследованный commit](https://github.com/hueyexe/opencode-ensemble/tree/f52c2afa305777b43026b1cdbc04502defa1a7fd): `src/v2-tools.ts`, `tools/team-spawn.ts`, `v2-client.ts`, `watchdog.ts`, `rpc.ts`, `tools/team-{merge,shutdown}.ts`. `args.model` имеет приоритет; адаптер вызывает `switchModel` до prompt. Публичный RPC даёт сводку участников, но не транзакционный API spawn.
-- [Jev Router, исследованный commit](https://github.com/drmaas/jev-router/tree/3c920e949d0b17b0b06c8fab9cd52d36f146ab2a): использованы идеи ограниченного choice, порога уверенности и сигнатуры ошибки. Реализация самостоятельная.
-- [OpenRouter Decisions contract и пример](https://openrouter.ai/docs/guides/community/jev-tutorial), [TypeSafe primitives](https://docs.typesafe.ai/primitives).
+- OpenCode: [server hooks and tools](https://opencode.ai/docs/build/plugins/server), [package format](https://opencode.ai/docs/build/plugins), [load order](https://opencode.ai/docs/plugins), and [model references](https://opencode.ai/docs/models/). In the pinned SDK, `model.list()` returns its entries in `.data`; some documentation examples differ.
+- [Ensemble source revision examined](https://github.com/hueyexe/opencode-ensemble/tree/f52c2afa305777b43026b1cdbc04502defa1a7fd): `src/v2-tools.ts`, `tools/team-spawn.ts`, `v2-client.ts`, `watchdog.ts`, `rpc.ts`, and `tools/team-{merge,shutdown}.ts`. `args.model` takes precedence; the adapter calls `switchModel` before the prompt. The public RPC provides a member summary, not a transactional spawn API.
+- [Jev Router source revision examined](https://github.com/drmaas/jev-router/tree/3c920e949d0b17b0b06c8fab9cd52d36f146ab2a): bounded choices, confidence thresholds, and error signatures informed this independent implementation.
+- [OpenRouter Decisions contract and example](https://openrouter.ai/docs/guides/community/jev-tutorial) and [TypeSafe primitives](https://docs.typesafe.ai/primitives).
 
-## Известные границы
+## Known limits
 
-- Отдельный `tests/live/openrouter.ts` прошёл с реальным ключом: OpenRouter Decisions API принял пакет вопросов `choice`, `score` и `noul` к `typesafe/jev-1.13`. Для синтетической задачи по документации получен `fast`, confidence `0.98`, `usage.cost` — $0.00002415. Сквозной тест Ensemble использует тестовый transport; один живой запрос не измеряет общую точность маршрутизации.
-- Основной режим — выбор при spawn. `experimental.model.resolve` действует на запрос в рамках одного провайдера; не реализованы автоматические переключения в активной сессии. Любой явный model в аргументах считается выбором пользователя: его происхождение hook не различает.
-- Маршрутизатор действует в location, где оба плагина активны в указанном порядке. Регистрируйте их глобально либо в закоммиченной конфигурации. Это не песочница Git и не защита от произвольного кода пользователя.
-- Бюджет и подавление повторов действуют в памяти экземпляра, не во всех рабочих деревьях или процессах вместе. История JSONL сохраняется, но `jev_status` и `jev_decisions` не восстанавливают статистику после перезагрузки. Файл журнала нужно ротировать отдельно.
-- Эвристики чувствительных изменений и родов работы ориентированы на русский и английский. Завершение без явного сообщения или операции на доске не считается подтверждённым результатом. При больших пачках задач начальная оценка ограничена `maxAgents`.
-- Не проверены Windows, последующие версии OpenCode, Git URL уже опубликованного пакета и долгие реальные stalled-сессии. Нет автопубликации.
+- **Live API evidence:** `tests/live/openrouter.ts` used a real key. The Decisions API accepted a batch of `choice`, `score`, and `noul` questions for `typesafe/jev-1.13`. For a synthetic documentation task it returned `fast`, confidence `0.98`, and `usage.cost` of $0.00002415. The Ensemble end-to-end test uses a test transport. One live request does not establish routing accuracy.
+- **Failover:** Selection normally happens at spawn. Runtime failover calls `switchModel` from the retry hook in the same router-selected session. It handles eligible initial HTTP errors and pre-response transport failures or timeouts. After streaming begins, transport failures follow the host retry policy to avoid duplicating tool calls. The catalog can rule out a known `provider.no-route`; it cannot guarantee provider initialization. The hook treats any explicit `model` argument as a user selection because it cannot tell who supplied it.
+- **Deployment:** Both plugins must be active in the specified order at the relevant location. Use global settings or commit the project configuration. The worktree check is not a Git sandbox or a defense against arbitrary user code.
+- **State and retention:** Budgets, duplicate suppression, and rotation cursors are per instance, not shared across all worktrees or processes. Runtime model state also uses plugin storage. JSONL history persists, but `jev_status` and `jev_decisions` do not reconstruct their counters and buffers after a reload. Rotate the log file separately.
+- **Task interpretation:** The task and risk heuristics recognize English and Russian. Without an explicit completion report or board operation, the router does not treat the work as confirmed complete. For large task batches, the initial assessment covers at most `maxAgents` tasks.
+- **Untested:** Windows, later OpenCode versions, installing a published revision by Git URL, and long-running real stalled sessions. Publishing is not automated.
 
-## Следующие улучшения
+## Next steps
 
-1. Оценить точность Jev и откалибровать confidence на размеченном наборе задач с живым ключом.
-2. Общий долговечный бюджет проекта, ротация JSONL и отчёт по сравнению baseline с фактическими исходами.
-3. Отдельный эксперимент с same-provider resolve и снятием model lease после этапа; расширить матрицу версий, систем и конфликтных merge.
+1. Measure Jev's routing accuracy and calibrate confidence against labeled tasks using the live API.
+2. Add a durable project-wide budget, JSONL log rotation, and a report comparing baseline predictions with observed outcomes.
+3. Exercise failover with live providers and long stalled sessions. Add a cooldown for unhealthy models and extend coverage to more versions, operating systems, and merge conflicts.

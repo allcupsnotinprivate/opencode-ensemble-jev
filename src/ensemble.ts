@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { EnsembleRpc } from "@hueyexe/opencode-ensemble/rpc"
 import { z } from "zod"
 import { Router, type RoutingDecision } from "./routing/strategic"
-import { selectModel } from "./routing/model"
+import type { ModelRuntime } from "./runtime"
 import { realpath } from "node:fs/promises"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -34,7 +34,11 @@ const team = z.object({
   team: z.string(),
   members: z.array(z.object({ status: z.string() })),
 })
-export async function ensemble(ctx: Plugin.Context, r: Router) {
+export async function ensemble(
+  ctx: Plugin.Context,
+  r: Router,
+  runtime?: Pick<ModelRuntime, "register" | "cancel">,
+) {
   const pending = new Set<string>()
   // Admission checks belong inside the executor: an observational hook is not
   // a reliable veto. Preserve the original executor, permissions and context.
@@ -47,6 +51,7 @@ export async function ensemble(ctx: Plugin.Context, r: Router) {
         let locked = false,
           reason = "admission-busy"
         let d: RoutingDecision | undefined
+        let runtimeName: string | undefined
         const terminal = (state: "spawned" | "rejected") =>
           r.audit.record({
             session_id: sid,
@@ -57,8 +62,11 @@ export async function ensemble(ctx: Plugin.Context, r: Router) {
             decision: state,
             spawn_state: state,
             selected_model: d?.model,
+            previous_model: d?.previousModel,
             outcome: reason,
-            fallback_used: false,
+            fallback_used:
+              d?.source === "fallback" ||
+              d?.reason === "catalog-model-unavailable",
             latency_ms: Date.now() - started,
           })
         try {
@@ -94,8 +102,38 @@ export async function ensemble(ctx: Plugin.Context, r: Router) {
             },
             context.signal,
           )
-          selectModel(r.c, await r.available(), d.tier, d.model)
+          const validated = r.models.revalidate(
+            await r.available(),
+            d,
+            sid,
+            d.source === "user",
+          )
+          if (validated.model !== d.model) {
+            const previousModel = d.model
+            d = {
+              ...d,
+              ...validated,
+              previousModel,
+              reason: "catalog-model-unavailable",
+            }
+            await r.audit.record({
+              session_id: sid,
+              call_id: context.id,
+              task_id: d.taskId,
+              trigger: "spawn",
+              decision_type: "model-fallback",
+              decision: d.tier,
+              selected_model: d.model,
+              previous_model: previousModel,
+              fallback_used: true,
+              outcome: d.reason,
+              latency_ms: Date.now() - started,
+            })
+          }
           reason = "cancelled"
+          context.signal.throwIfAborted()
+          runtimeName = a.name
+          await runtime?.register(sid, runtimeName, d)
           context.signal.throwIfAborted()
           reason = "ensemble-error"
           const result = await execute(
@@ -108,9 +146,11 @@ export async function ensemble(ctx: Plugin.Context, r: Router) {
             context,
           )
           reason = "ensemble-accepted"
+          if (d.source !== "user") r.models.assigned(sid, d)
           await terminal("spawned")
           return result
         } catch (error) {
+          if (runtimeName) await runtime?.cancel(sid, runtimeName)
           await terminal("rejected")
           throw error
         } finally {

@@ -12,6 +12,7 @@
     "routeOnFailure": true,
     "routeOnCompletion": true,
     "tacticalRouting": false,
+    "modelRotation": "off",
     "minConfidence": 0.7,
     "cooldownSteps": 3,
     "maxEscalationsPerTask": 2

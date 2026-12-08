@@ -1,38 +1,54 @@
-# Поток решения
+# How a task gets its model
 
-1. При `team_tasks_add` Lead получает начальную оценку первых `maxAgents` задач. Остальные оцениваются по запросу или при spawn. Lead получает инструкции через `session.hook("context")`. Изменения требований сообщаются вызовом `jev_route_task` с `trigger:"phase"`.
-2. Обёртка executor `team_spawn` через `tool.transform` проверяет допуск до обращения к Jev, в том числе в Code Mode. Локальная классификация строит компактный `state`. Jev оценивает tier, сложность, планирование, изоляцию, параллелизм и review одной пачкой независимых вопросов. ID моделей не являются вариантами Jev.
-3. Строгий парсер проверяет тип каждого запрошенного ответа, известность выбранной категории, диапазоны score и вероятностей. Используется provider confidence, а не придуманное объяснение. Повтор допустим только для transport/429/5xx в пределах общего дедлайна. Одинаковые наборы признаков и стадия в одной сессии разделяют promise с TTL 60 секунд; это относится и к сбоям.
-4. Список кандидатов — пересечение пользовательского списка и `ctx.model.list().data`. Поиск идёт по порядку внутри tier, затем к менее мощным доступным tier, затем к более мощным до потолка бюджета. Модель пользователя проходит те же ограничения. Для критичных изменений локальный минимум review — deep, если дополнительная проверка включена.
-5. Обёртка публичного executor повторно проверяет модель, запрашивает `EnsembleRpc.teamContext`, проверяет лимит и передаёт исходному executor `model`, `worktree`, `plan_approval`. Слот защищён от одновременных вызовов одного Lead. `parallel` — рекомендация о декомпозиции; `maxAgents` — ограничение запуска. Никакого доступа к хранилищу Ensemble.
-6. При переходе в дочерний checkout в metadata сессии сохраняются только производные признаки задачи. Ошибки сравниваются по локальному хешу инструмента и аргументов, без передачи аргументов. Тактическая рекомендация действует на следующем шаге; повторная сигнатура и cooldown подавляют повтор. Платформенный retry не переопределяется. Watchdog Ensemble сам определяет stalled; маршрутизатор распознаёт его нотификацию при prompt admission. Этот конкретный путь зависит от формата сообщения Ensemble.
-7. Успешный `team_tasks_complete` или структурированный отчёт `<status>completed</status>` через `team_message` инициирует дополнительный review. Уровень записывается в контекст Lead по ключу задачи. Это событие означает отчёт исполнителя, не подтверждение тестов. `team_results`, `team_shutdown` и `team_merge` исполняются Ensemble.
+## From planning to spawn
 
-## Карта репозитория
+1. **Assess the work.** When the lead calls `team_tasks_add`, it gets an initial assessment for the first `maxAgents` tasks. Remaining tasks are assessed on demand or at spawn. The lead receives routing instructions through `session.hook("context")` and can request a new assessment with `jev_route_task` and `trigger: "phase"` when requirements change.
+2. **Check admission.** A `tool.transform` wrapper on the `team_spawn` executor checks `EnsembleRpc.teamContext` and the agent limit before consulting Jev, including for calls from Code Mode. It prevents concurrent admissions from the same lead. `parallel` is advice about splitting work; `maxAgents` is an enforced limit. The wrapper uses Ensemble's public interface, not its storage.
+3. **Ask Jev about the task.** The router derives a compact set of features locally and sends independent questions about tier, complexity, planning, isolation, parallel work, and review in one batch. Jev never chooses a model ID. The parser checks each answer's type, known categories, score ranges, and probabilities. The confidence value comes from the provider. Only transport errors, HTTP `429`, and `5xx` responses qualify for a retry, within the original deadline. Identical assessments in the same session and stage share a promise with a 60-second TTL, including failures.
+4. **Select a permitted model.** Candidates must appear in both the configured tier lists and the catalog from `ctx.model.list().data`. The router tries the chosen tier in list order, then lower tiers, then higher ones up to the budget cap. In round-robin mode, each lead session has a cursor per tier. Only an accepted router-selected spawn advances it. An explicit model must pass the same checks and is never rotated. With review enabled, a recognized high-risk change gets at least a `deep` review.
+5. **Start the teammate.** The wrapper rechecks the catalog, registers the pending assignment, checks for cancellation, and passes `model`, `worktree`, and `plan_approval` to Ensemble's executor. If the catalog changed, it can replace a router-selected model before spawn. If the user selected the model, it reports an error instead.
+
+## While the teammate runs
+
+The child session's routing metadata contains derived task features rather than raw task text. Model assignments live separately in OpenCode plugin storage so the lead and child worktree instances can share them without competing with lifecycle metadata writes.
+
+For eligible HTTP errors (`404`, `408`, `410`, `429`, `5xx`), the retry hook can switch a router-selected child to an untried model in the same tier. Transport errors and timeouts qualify only before a provider response. The hook retries generation in the existing session; it does not replay `team_spawn`.
+
+If Ensemble reapplies the teammate's original model on a later prompt, the router restores the active failover model. An explicit `team_message.model` changes who controls the model: the wrapper first asks Ensemble to update the model, releases the router's assignment, then delivers any nonempty message. A subsequent approval or delivery error does not undo the model change. Each in-progress change marker has an owner and expires. Pending assignments, active state, and release records carry a generation ID so delayed writes and retries can recognize a release. A new teammate with the same name gets a new generation ID.
+
+For tactical advice, the router compares errors using local hashes of the tool and arguments without sending those arguments to Jev. Advice applies to the next step; error signatures and a cooldown suppress repeat advice. Ensemble's watchdog detects a stalled teammate. The router recognizes the notification at prompt admission, so this path depends on Ensemble's message format.
+
+## Completion and review
+
+A successful `team_tasks_complete` or a structured `<status>completed</status>` report to the lead via `team_message` can trigger a review recommendation. The outbox delivers the review level to the lead's context under a task-specific key. Completion is the worker's report, not proof that tests passed. Ensemble still executes `team_results`, `team_shutdown`, and `team_merge`.
+
+## Repository map
 
 ```text
 src/
-  index.ts                 V2 entrypoint, каталог моделей, четыре инструмента
-  config.ts                схема Zod, defaults, overlay
-  jev/client.ts            OpenRouter transport, схемы, deadline/retry
-  routing/policy.ts        локальные признаки, вопросы, минимумы review
-  routing/model.ts         разрешённые модели, приоритет и потолок
-  routing/strategic.ts     бюджет, кеш, стратегическое решение
-  routing/tactical.ts      lease, сигнатуры ошибок, cooldown, эскалация
-  ensemble.ts              admission, аудит результата, привязка checkout
-  lifecycle.ts             задачи, ошибки, границы этапов, review → Lead
-  review-outbox.ts         очередь доставки review в OpenCode storage, повтор после перезагрузки
-  telemetry.ts             JSONL, буфер и счётчики
+  index.ts                 V2 entrypoint, model catalog, and four public tools
+  config.ts                Zod schema, defaults, and configuration merging
+  jev/client.ts            OpenRouter transport, response schemas, deadlines, retries
+  routing/policy.ts        Local task features, questions, and review floors
+  routing/model.ts         Allowed models, tier order, rotation, and tier cap
+  routing/strategic.ts     Budget, assessment cache, and routing decisions
+  routing/tactical.ts      Leases, error signatures, cooldowns, and escalation
+  ensemble.ts              Spawn admission, outcome audit, and checkout binding
+  lifecycle.ts             Tasks, errors, stage boundaries, and review selection
+  runtime.ts               Catalog and runtime failover; state shared across worktrees
+  review-outbox.ts         Review delivery queue in plugin storage; replay on reload
+  telemetry.ts             JSONL audit, recent records, and counters
 tests/
-  router.test.ts           клиент, политики, конфиг, гонки, аудит
-  live/run.ts              сквозной тест изолированного OpenCode CLI
-  live/probe/index.ts      проверка мутации аргументов Code Mode
-  live/decisions/index.ts  тестовая инъекция transport
-  live/broken-worktree/    тестовая стратегия отказа
-  live/openrouter.ts       ручной сетевой smoke
-examples/                  opencode.json и ensemble-jev.json
-docs/                      архитектура и протокол совместимости
-.github/workflows/ci.yml   типы, unit, real-host и упаковка
+  router.test.ts           Client, policy, configuration, rotation, races, and audit
+  runtime.test.ts          Failover, worktree storage, model variants, and retry limits
+  live/run.ts              End-to-end tests with an isolated OpenCode CLI
+  live/probe/index.ts      Code Mode argument mutation probe
+  live/decisions/index.ts  Injected test transport
+  live/broken-worktree/    Worktree failure fixture
+  live/openrouter.ts       Manual live API smoke test
+examples/                  opencode.json and ensemble-jev.json
+docs/                      Operator guide, architecture, and compatibility evidence
+.github/workflows/ci.yml   Type checks, unit tests, real-host tests, and packaging
 ```
 
-`src/index.ts` экспортируется непосредственно как server part; runtime не зависит от Bun API. Тестовая подмена transport не настраивается через JSON. Политики не анализируют свободный текст ответа Jev. Все причины в журнале формируются кодом.
+The package exports `src/index.ts` directly as its server entrypoint. The runtime does not depend on Bun APIs. JSON configuration cannot select the test transport. Routing policy does not parse free-form Jev explanations; the code supplies the reasons written to the audit log.

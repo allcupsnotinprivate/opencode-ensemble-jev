@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { config, loadConfig } from "../src/config"
 import { Jev } from "../src/jev/client"
-import { selectModel } from "../src/routing/model"
+import { ModelPool, selectModel } from "../src/routing/model"
 import { questions } from "../src/routing/policy"
 import { Router, type Task } from "../src/routing/strategic"
 import { Lease, adviseFailure } from "../src/routing/tactical"
@@ -279,6 +279,83 @@ test("explicit model precedence, availability and budget", async () => {
     ),
   ).toThrow()
 })
+test("round-robin rotates once per decision, skips unavailable models and isolates sessions", async () => {
+  const rotated = config({
+    routing: { modelRotation: "round-robin" },
+    models: { fast: ["p/a", "p/b", "p/c"] },
+  })
+  let available = ["p/a", "p/b", "p/c"]
+  const r = new Router(
+    rotated,
+    new Jev(rotated.jev, ""),
+    new Audit("", { ...rotated.telemetry, enabled: false }),
+    async () => available,
+  )
+  const documentation: Task = {
+    description: "Documentation update",
+    role: "explore",
+    trigger: "spawn",
+  }
+  const selected = async (session = "s") => {
+    const assignment = await r.route(session, documentation)
+    r.models.assigned(session, assignment)
+    return assignment.model
+  }
+  await r.route("s", { ...documentation, trigger: "evaluate" })
+  await r.route("s", documentation) // rejected before assignment
+  expect(await selected()).toBe("p/a")
+  expect(await selected()).toBe("p/b")
+  available = ["p/a", "p/c"]
+  expect(await selected()).toBe("p/c")
+  available = ["p/a", "p/b", "p/c"]
+  expect(await selected()).toBe("p/a")
+  expect(await selected("other")).toBe("p/a")
+  expect(
+    await r.route("s", { ...documentation, model: "p/c" }),
+  ).toMatchObject({ model: "p/c", source: "user" })
+  expect(await selected()).toBe("p/b")
+})
+test("round-robin permits a single available model but runtime exclusions remain hard", async () => {
+  const rotated = config({
+    routing: { modelRotation: "round-robin" },
+    models: { fast: ["p/a", "p/b"] },
+  })
+  const r = new Router(
+    rotated,
+    new Jev(rotated.jev, ""),
+    new Audit("", { ...rotated.telemetry, enabled: false }),
+    async () => ["p/a"],
+  )
+  const task: Task = {
+    description: "Documentation update",
+    role: "explore",
+    trigger: "spawn",
+  }
+  expect((await r.route("s", task)).model).toBe("p/a")
+  expect((await r.route("s", task)).model).toBe("p/a")
+  expect(() =>
+    r.models.select(["p/a"], "fast", { scope: "s", exclude: ["p/a"] }),
+  ).toThrow("No available")
+})
+test("default-variant aliases cannot bypass rotation or attempted exclusions", () => {
+  for (const models of [
+    ["p/a", "p/a#default", "p/b"],
+    ["p/a#default", "p/a", "p/b"],
+  ]) {
+    const c = config({
+      routing: { modelRotation: "round-robin" },
+      models: { fast: models },
+    })
+    const pool = new ModelPool(c)
+    const assignment = pool.select(models, "fast", { scope: "s" })
+    pool.assigned("s", assignment)
+    const first = assignment.model
+    expect(pool.select(models, "fast", { scope: "s" }).model).toBe("p/b")
+    expect(
+      new ModelPool(c).select(models, "fast", { exclude: [first] }).model,
+    ).toBe("p/b")
+  }
+})
 test("concurrent identical state coalesces only within a session", async () => {
   const { r, requests } = fixture()
   await Promise.all(["s1", "s1", "s2"].map((s) => r.route(s, task)))
@@ -376,6 +453,7 @@ test("config overlays replace arrays while retaining sibling keys", async () => 
     expect(loaded.models).toEqual({ ...c.models, fast: ["custom/a"] })
     expect(loaded.jev.model).toBe("~typesafe/jev-latest")
     expect(() => config({ jev: { maxRetries: 100 } })).toThrow()
+    expect(() => config({ routing: { modelRotation: "random" } })).toThrow()
   } finally {
     await rm(dir, { recursive: true })
   }

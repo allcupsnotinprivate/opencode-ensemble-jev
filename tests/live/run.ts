@@ -8,6 +8,13 @@ const probe = process.argv.includes("--probe")
 const decisions = process.argv.includes("--decisions")
 const broken = process.argv.includes("--broken")
 const invalid = process.argv.includes("--invalid")
+const failover404 = process.argv.includes("--failover-404")
+const partialModelChange = process.argv.includes("--partial-model-change")
+const explicitChange =
+  process.argv.includes("--explicit-model-change") || partialModelChange
+const failover =
+  process.argv.includes("--failover") || failover404 || explicitChange
+const rotation = process.argv.includes("--rotation")
 const root = await realpath(await mkdtemp(join(tmpdir(), "jev-live-")))
 const repo = join(root, "repo")
 await mkdir(join(repo, ".opencode"), { recursive: true })
@@ -20,8 +27,34 @@ const steps = [
   "return await tools.team_status({})",
   "return await tools.team_results({})",
   'return await tools.team_shutdown({member:"first",force:true})',
-  'return await tools.team_merge({member:"first"})',
 ]
+if (explicitChange)
+  steps.splice(
+    5,
+    0,
+    partialModelChange
+      ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Approve this plan",approve:true,force:true})'
+      : 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Continue after the explicit model change.",force:true})',
+  )
+if (partialModelChange)
+  steps.splice(
+    6,
+    0,
+    'return await tools.team_message({to:"second",text:"Continue after the rejected plan approval.",force:true})',
+  )
+else if (explicitChange)
+  steps.splice(
+    6,
+    0,
+    'return await tools.team_message({to:"second",model:"fixture/balanced",text:"",force:true})',
+  )
+steps.push('return await tools.team_merge({member:"first"})')
+if (rotation) {
+  steps[1] =
+    'return await tools.team_spawn({name:"first",agent:"build",prompt:"Update docs first."})'
+  steps[2] =
+    'return await tools.team_spawn({name:"second",agent:"build",prompt:"Update docs second."})'
+}
 if (probe) steps.length = 3
 if (broken) steps.length = 2
 if (invalid)
@@ -37,7 +70,10 @@ let next = 0
 const reported = new Set<string>(),
   directories = new Set<string>()
 const childSteps = new Map<string, number>()
+let failedFast = false
 const firstReported = Promise.withResolvers<void>()
+const explicitChanged = Promise.withResolvers<void>()
+let explicitRequested = false
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -48,6 +84,20 @@ const server = Bun.serve({
       messages?: unknown
     }
     const primary = body.tools?.some((t) => t.function.name === "execute")
+    if (failover && primary && body.model === "fast" && !failedFast) {
+      failedFast = true
+      models.push(body.model)
+      return Response.json(
+        {
+          error: {
+            message: "Fixture model temporarily unavailable",
+            type: "server_error",
+            code: "model_unavailable",
+          },
+        },
+        { status: failover404 ? 404 : 503 },
+      )
+    }
     if (primary && body.model === "lead") {
       for (const match of JSON.stringify(body.messages).matchAll(
         /Additional review: (\w+)\. Target: board task ([\w-]+); worker session: (ses_[\w-]+)/g,
@@ -67,8 +117,18 @@ const server = Bun.serve({
     if (primary && process.env.KEEP_FIXTURE)
       console.log(JSON.stringify(body.messages).slice(-700))
     let action = primary && body.model === "lead" ? steps[next++] : undefined
-    const firstModel = probe ? "probed" : decisions ? "balanced" : "strong"
+    const firstModel = probe
+      ? "probed"
+      : decisions
+        ? "balanced"
+        : rotation
+          ? "fast"
+          : "strong"
     let direct: undefined | { name: string; args: object }
+    if (explicitChange && action?.includes('model:"fixture/fast"'))
+      explicitRequested = true
+    if (explicitRequested && primary && body.model === "fast")
+      explicitChanged.resolve()
     if (!probe && primary && body.model !== "lead") {
       const n = childSteps.get(body.model) ?? 0
       childSteps.set(body.model, n + 1)
@@ -95,6 +155,8 @@ return "Board complete"`
           'return await tools.team_message({to:"lead",text:"<task-result><status>completed</status><summary>fixture complete</summary></task-result>"})'
       } else if (body.model === firstModel) firstReported.resolve()
     }
+    if (explicitChange && (action?.includes("team_shutdown") || action?.includes('model:"fixture/balanced"')))
+      await Promise.race([explicitChanged.promise, Bun.sleep(4000)])
     if (action?.includes("team_status")) {
       await Promise.race([firstReported.promise, Bun.sleep(4000)])
       const trees = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], {
@@ -190,7 +252,7 @@ try {
           package: "@opencode/ai/providers/openai-compatible",
           settings: { baseURL: `${server.url}v1`, apiKey: "fixture" },
           models: Object.fromEntries(
-            ["lead", "probed", "fast", "balanced", "strong"].map((id) => [
+            ["lead", "probed", "fast", "fast-b", "balanced", "strong"].map((id) => [
               id,
               {},
             ]),
@@ -204,8 +266,12 @@ try {
     invalid
       ? "{"
       : JSON.stringify({
+          routing: { modelRotation: rotation ? "round-robin" : "off" },
           models: {
-            fast: ["fixture/fast"],
+            fast:
+              rotation || failover
+                ? ["fixture/fast", "fixture/fast-b"]
+                : ["fixture/fast"],
             balanced: ["fixture/balanced"],
             strong: ["fixture/strong"],
           },
@@ -281,16 +347,21 @@ try {
         ? ["strong"]
         : decisions
           ? ["balanced", "strong"]
-          : ["strong", "fast"])
+          : rotation
+            ? ["fast", "fast-b"]
+            : failover
+              ? ["strong", "fast", "fast-b"]
+              : ["strong", "fast"])
     assert(models.includes(m), `no child generation on ${m}`)
   if (broken) assert(denied, "shared writer received tools")
   if (!probe && !broken && !invalid) {
-    assert(
-      toolReplies.some(
-        (t) => t.includes("reviewLevel") && t.includes("evaluate"),
-      ),
-      "minimal jev_evaluate call failed",
-    )
+    if (!rotation)
+      assert(
+        toolReplies.some(
+          (t) => t.includes("reviewLevel") && t.includes("evaluate"),
+        ),
+        "minimal jev_evaluate call failed",
+      )
     assert.equal(directories.size, 2)
     assert.equal(
       await Bun.file(join(repo, "fixture.txt")).text(),
@@ -316,6 +387,41 @@ try {
     )
     const accepted = audit.filter((row) => row.spawn_state === "spawned")
     assert.equal(accepted.length, 2)
+    if (rotation)
+      assert.deepEqual(
+        audit
+          .filter((row) => row.spawn_state === "selected")
+          .map((row) => row.selected_model),
+        ["fixture/fast", "fixture/fast-b"],
+      )
+    if (failover)
+      assert(
+        audit.some(
+          (row) =>
+            row.decision_type === "model-fallback" &&
+            row.previous_model === "fixture/fast" &&
+            row.selected_model === "fixture/fast-b" &&
+            row.outcome === "runtime-model-unavailable",
+        ),
+        "missing runtime model failover",
+      )
+    if (explicitChange) {
+      if (partialModelChange)
+        assert(
+          toolReplies.some((t) => t.includes("not in plan approval mode")),
+          "fixture did not exercise a post-model-update rejection",
+        )
+      else {
+        assert(toolReplies.some((t) => t.includes("Updated second's model to fixture/balanced")))
+        assert(!models.includes("balanced"), "empty model-only message woke the child")
+      }
+      assert(models.lastIndexOf("fast") > models.indexOf("fast-b"))
+      assert.equal(
+        audit.filter((row) => row.decision_type === "model-fallback").length,
+        1,
+        "explicit model change did not disable runtime failover",
+      )
+    }
     for (const row of accepted)
       assert(
         audit.some(
@@ -368,7 +474,7 @@ try {
       reviews.filter(
         (row) => row.session_id === worker && row.decision === "deep",
       ).length,
-      2,
+      rotation ? 1 : 2,
       "expected board migration and stage report reviews",
     )
     assert(

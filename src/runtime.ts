@@ -1,0 +1,676 @@
+import type { Plugin } from "@opencode/plugin"
+import { createHash } from "node:crypto"
+import { z } from "zod"
+import { tiers } from "./config"
+import type { Router, RoutingDecision } from "./routing/strategic"
+
+const ref = z.object({
+  providerID: z.string(),
+  id: z.string(),
+  variant: z.string().optional(),
+})
+const runtimeState = z.strictObject({
+  generation: z.string().min(1),
+  session: z.string().min(1),
+  name: z.string().min(1),
+  scope: z.string().min(1),
+  tier: z.enum(tiers),
+  model: z.string().min(1),
+  attempted: z.array(z.string().min(1)).max(64),
+  revision: z.number().nonnegative(),
+})
+type State = z.infer<typeof runtimeState>
+const pendingState = z.strictObject({
+  generation: z.string().min(1),
+  tier: z.enum(tiers),
+  model: z.string().min(1),
+  created: z.number().nonnegative(),
+})
+const releaseState = z.strictObject({
+  released: z.number().nonnegative(),
+  generation: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  session: z.string().min(1).optional(),
+})
+const changeState = z.strictObject({
+  model: z.string().min(1),
+  started: z.number().nonnegative(),
+})
+type Pending = z.infer<typeof pendingState>
+
+const format = (model: z.infer<typeof ref>) =>
+  `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
+const canonical = (model: string) => model.replace(/#default$/, "")
+const sameModel = (a: string, b: string) => canonical(a) === canonical(b)
+const includesModel = (models: readonly string[], model: string) =>
+  models.some((candidate) => sameModel(candidate, model))
+const key = (session: string, name: string) => `${session}\0${name}`
+const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex").slice(0, 32)
+
+export function isModelUnavailable(error: {
+  type?: string
+  message: string
+  status?: number
+}) {
+  if (/abort|cancel/i.test(error.message)) return false
+  if (
+    error.type === "provider.no-route" ||
+    error.type === "provider.transport" ||
+    error.type === "provider.timeout"
+  )
+    return true
+  const status = error.status
+  if (status === 404 || status === 408 || status === 410 || status === 429)
+    return true
+  if (status !== undefined && status >= 500) return true
+  if (
+    status === 400 &&
+    /model.*(not found|does not exist|unavailable)|no such model/i.test(
+      error.message,
+    )
+  )
+    return true
+  if (status !== undefined) return false
+  return /timed? ?out|failed to fetch|fetch failed|network|econn(reset|refused)|epipe|etimedout|socket hang up|load failed/i.test(
+    error.message,
+  )
+}
+
+/** Runtime failover for router-selected Ensemble children, never a second spawn. */
+export class ModelRuntime {
+  private pending = new Map<string, Pending>()
+  private sessions = new Map<string, State>()
+  private requests = new Map<string, { model: string; responded: boolean }>()
+
+  constructor(
+    private ctx: Plugin.Context,
+    private r: Router,
+  ) {}
+
+  private storageKey(session: string, name: string) {
+    return `runtime-v1-${hash(this.ctx.location.project.id)}-${hash(key(session, name))}`
+  }
+
+  private stateKey(session: string) {
+    return `runtime-state-v1-${hash(this.ctx.location.project.id)}-${hash(session)}`
+  }
+
+  private memberKey(scope: string, name: string) {
+    return `runtime-member-v1-${hash(this.ctx.location.project.id)}-${hash(key(scope, name))}`
+  }
+
+  private releaseKey(session: string) {
+    return `runtime-release-v1-${hash(this.ctx.location.project.id)}-${hash(session)}`
+  }
+
+  private memberReleaseKey(scope: string, name: string) {
+    return `runtime-member-release-v1-${hash(this.ctx.location.project.id)}-${hash(key(scope, name))}`
+  }
+
+  private changePrefix(scope: string, name: string) {
+    return `runtime-change-v1-${hash(this.ctx.location.project.id)}-${hash(key(scope, name))}-`
+  }
+
+  private changeKey(scope: string, name: string, owner: string) {
+    return `${this.changePrefix(scope, name)}${hash(owner)}`
+  }
+
+  async register(session: string, name: string, decision: RoutingDecision) {
+    if (decision.source === "user") {
+      await this.cancel(session, name)
+      return
+    }
+    const now = Date.now()
+    for (const [k, v] of this.pending)
+      if (now - v.created > 300_000) this.pending.delete(k)
+    const pending = {
+      generation: crypto.randomUUID(),
+      tier: decision.tier,
+      model: decision.model,
+      created: now,
+    }
+    this.pending.set(key(session, name), pending)
+    if (this.pending.size > 512)
+      this.pending.delete(this.pending.keys().next().value!)
+    try {
+      // Worktrees run separate plugin instances; storage carries only policy data.
+      await this.ctx.storage.set(this.storageKey(session, name), pending)
+    } catch {
+      // Same-location operation can still use the in-memory pending binding.
+    }
+  }
+
+  async cancel(session: string, name: string) {
+    this.pending.delete(key(session, name))
+    try {
+      await this.ctx.storage.remove(this.storageKey(session, name))
+    } catch {
+      /* Expiry guards a stale persisted binding. */
+    }
+  }
+
+  snapshot(session: string) {
+    const state = this.sessions.get(session)
+    return state ? { ...state, attempted: [...state.attempted] } : undefined
+  }
+
+  private async take(child: string, parent: string, name: string) {
+    const k = key(parent, name)
+    let pending = this.pending.get(k)
+    if (!pending) {
+      try {
+        const parsed = pendingState.safeParse(
+          await this.ctx.storage.get(this.storageKey(parent, name)),
+        )
+        if (parsed.success) pending = parsed.data
+      } catch {
+        /* A storage outage only disables cross-location runtime failover. */
+      }
+    }
+    if (!pending || Date.now() - pending.created > 300_000) {
+      await this.cancel(parent, name)
+      return
+    }
+    const state: State = {
+      generation: pending.generation,
+      session: child,
+      name,
+      scope: parent,
+      tier: pending.tier,
+      model: pending.model,
+      attempted: [pending.model],
+      revision: pending.created,
+    }
+    this.sessions.set(child, state)
+    if (this.sessions.size > 512)
+      this.sessions.delete(this.sessions.keys().next().value!)
+    // Publish the child binding before retiring the pending binding. The lead
+    // can release this generation from another worktree throughout the handoff.
+    if (await this.persist(child, state)) await this.cancel(parent, name)
+    else this.pending.delete(k) // Leave the durable pending identity until expiry.
+    const release = await this.releaseFor(state)
+    if (release) await this.applyRelease(state, release)
+  }
+
+  private async switchModel(session: string, model: string) {
+    const hash = model.indexOf("#")
+    const base = hash < 0 ? model : model.slice(0, hash)
+    const slash = base.indexOf("/")
+    if (slash <= 0 || slash >= base.length - 1)
+      throw new Error("Invalid managed model reference")
+    await this.ctx.session.switchModel({
+      sessionID: session,
+      model: {
+        providerID: base.slice(0, slash),
+        id: base.slice(slash + 1),
+        ...(hash >= 0 ? { variant: model.slice(hash + 1) } : {}),
+      },
+    })
+  }
+
+  private async switchManaged(state: State, model: string) {
+    const priorRelease = await this.releaseFor(state)
+    if (priorRelease) {
+      await this.applyRelease(state, priorRelease)
+      return false
+    }
+    state.revision = Date.now()
+    await this.switchModel(state.session, model)
+    const release = await this.releaseFor(state)
+    if (release) {
+      await this.applyRelease(state, release)
+      return false
+    }
+    return true
+  }
+
+  private async applyRelease(
+    state: State,
+    release: z.infer<typeof releaseState>,
+  ) {
+    this.sessions.delete(state.session)
+    this.requests.delete(state.session)
+    // A retry is only a reader of explicit choices. Never write an old choice
+    // back as a release; a newer team_message may finish during switchModel.
+    while (release.model) {
+      await this.switchModel(state.session, release.model)
+      const current = await this.releaseFor(state)
+      if (!current || current.model === release.model) break
+      release = current
+    }
+  }
+
+  private async persist(session: string, state: State) {
+    try {
+      // Releases are retained: a delayed older persist must not erase one.
+      await Promise.all([
+        this.ctx.storage.set(this.stateKey(session), {
+          ...state,
+          attempted: [...state.attempted],
+        }),
+        this.ctx.storage.set(this.memberKey(state.scope, state.name), {
+          ...state,
+          attempted: [...state.attempted],
+        }),
+      ])
+      return true
+    } catch {
+      // The in-memory binding remains authoritative for this plugin instance.
+      return false
+    }
+  }
+
+  private async readState(session: string) {
+    try {
+      const parsed = runtimeState.safeParse(
+        await this.ctx.storage.get(this.stateKey(session)),
+      )
+      if (parsed.success) {
+        const state: State = {
+          ...parsed.data,
+          attempted: parsed.data.attempted.includes(parsed.data.model)
+            ? [...parsed.data.attempted]
+            : [...parsed.data.attempted, parsed.data.model],
+        }
+        this.sessions.set(session, state)
+        return state
+      }
+    } catch {
+      // Fall back to this instance's in-memory binding.
+    }
+    return this.sessions.get(session)
+  }
+
+  private async releaseFor(state: State) {
+    try {
+      for (const value of await Promise.all([
+        // The member record carries subsequent choices even after management
+        // ends. The session record survives reuse of the member name.
+        this.ctx.storage.get(this.memberReleaseKey(state.scope, state.name)),
+        this.ctx.storage.get(this.releaseKey(state.session)),
+      ])) {
+        const parsed = releaseState.safeParse(value)
+        if (parsed.success && parsed.data.generation === state.generation)
+          return parsed.data
+      }
+    } catch {
+      /* A storage outage cannot prove a release. */
+    }
+  }
+
+  private async released(state: State) {
+    return Boolean(await this.releaseFor(state))
+  }
+
+  private async changing(scope: string, name: string) {
+    try {
+      const page = await this.ctx.storage.scan({
+        prefix: this.changePrefix(scope, name),
+        limit: 100,
+      })
+      let active = false
+      for (const entry of page.entries) {
+        const marker = changeState.safeParse(entry.value)
+        if (marker.success && Date.now() - marker.data.started <= 300_000) {
+          active = true
+          continue
+        }
+        await this.ctx.storage.remove(entry.key).catch(() => {})
+      }
+      return active
+    } catch {
+      return false
+    }
+  }
+
+  private async clear(state: State, model?: string) {
+    const { session, scope, name, generation } = state
+    const release = {
+      released: Date.now(), generation, session, ...(model ? { model } : {}),
+    }
+    this.sessions.delete(session)
+    this.requests.delete(session)
+    try {
+      await this.ctx.storage.set(this.memberReleaseKey(scope, name), release)
+      await this.ctx.storage.set(this.releaseKey(session), release)
+      await this.ctx.storage.remove(this.stateKey(session))
+      await this.ctx.storage.remove(this.memberKey(scope, name))
+    } catch {
+      /* An orphaned record is policy-only and contains no task content. */
+    }
+  }
+
+  private async releaseMember(scope: string, name: string, model: string) {
+    let assigned: State | undefined
+    let generation = this.pending.get(key(scope, name))?.generation
+    let previous: z.infer<typeof releaseState> | undefined
+    try {
+      // Read in handoff order: if pending is gone, take() has already
+      // published the member binding.
+      const pending = await this.ctx.storage.get(this.storageKey(scope, name))
+      generation = pendingState.safeParse(pending).data?.generation ?? generation
+      const [member, release] = await Promise.all([
+        this.ctx.storage.get(this.memberKey(scope, name)),
+        this.ctx.storage.get(this.memberReleaseKey(scope, name)),
+      ])
+      assigned = runtimeState.safeParse(member).data
+      previous = releaseState.safeParse(release).data
+    } catch {
+      /* The bounded in-memory index below remains available. */
+    }
+    if (!assigned)
+      for (const state of this.sessions.values())
+        if (state.scope === scope && state.name === name) {
+          assigned = state
+          break
+        }
+    if (assigned && (!generation || assigned.generation === generation)) {
+      await this.clear(assigned, model)
+      await this.cancel(scope, name)
+      return assigned.session
+    }
+    // A second explicit change still belongs to the released generation,
+    // even though clear() removed its managed-state records.
+    const session =
+      !generation || generation === previous?.generation
+        ? previous?.session
+        : undefined
+    generation ??= previous?.generation
+    try {
+      if (generation) {
+        const release = {
+          released: Date.now(), generation, model, ...(session ? { session } : {}),
+        }
+        await this.ctx.storage.set(this.memberReleaseKey(scope, name), release)
+        if (session) await this.ctx.storage.set(this.releaseKey(session), release)
+      }
+    } catch {
+      /* An orphaned record is policy-only and contains no task content. */
+    }
+    await this.cancel(scope, name)
+  }
+
+  private async sessionState(session: string) {
+    const state = await this.readState(session)
+    if (!state) return
+    if (await this.released(state)) {
+      this.sessions.delete(session)
+      this.requests.delete(session)
+      return
+    }
+    // A model update is executing in Ensemble. Do not fight its switch; a
+    // rejected update removes this marker and leaves management unchanged.
+    if (await this.changing(state.scope, state.name)) return
+    return state
+  }
+
+  async setup() {
+    await this.ctx.tool.transform((editor) =>
+      editor.update("team_message", (def) => {
+        const execute = def.execute
+        def.execute = async (input, context) => {
+          const parsed = z
+            .object({
+              to: z.string(),
+              model: z.string(),
+              text: z.string().optional(),
+            })
+            .safeParse(input)
+          if (!parsed.success) return execute(input, context)
+          const owner = crypto.randomUUID()
+          const settle = async () => {
+            const session = await this.releaseMember(
+              context.sessionID,
+              parsed.data.to,
+              parsed.data.model,
+            )
+            if (session) await this.switchModel(session, parsed.data.model)
+          }
+          try {
+            await this.ctx.storage.set(
+              this.changeKey(context.sessionID, parsed.data.to, owner),
+              { model: parsed.data.model, started: Date.now() },
+            )
+          } catch {
+            /* The original executor still validates and performs the update. */
+          }
+          try {
+            if (!parsed.data.text) {
+              const result = await execute(input, context)
+              await settle()
+              return result
+            }
+            // Ensemble updates the member model before delivering/validating the
+            // message. Separate those phases so a later message error cannot
+            // leave the router managing a model the lead explicitly replaced.
+            await execute(
+              {
+                ...input,
+                text: undefined,
+                approve: undefined,
+                reject: undefined,
+                force: undefined,
+              },
+              context,
+            )
+            await settle()
+            return execute({ ...input, model: undefined }, context)
+          } finally {
+            try {
+              await this.ctx.storage.remove(
+                this.changeKey(context.sessionID, parsed.data.to, owner),
+              )
+            } catch {
+              /* A stale change marker only conservatively disables management. */
+            }
+          }
+        }
+      }),
+    )
+    await this.ctx.session.hook("prompt", async (e) => {
+      const info = await this.ctx.session.get({ sessionID: e.sessionID })
+      let state = await this.sessionState(e.sessionID)
+      if (!state && info.parentID) {
+        const match = /^You are "([^"]+)"[\s\S]*\nYour task:\n/.exec(
+          e.prompt.text,
+        )
+        if (match && !(await this.changing(info.parentID, match[1]))) {
+          await this.take(e.sessionID, info.parentID, match[1])
+          state = await this.sessionState(e.sessionID)
+        }
+      }
+      if (!state) return
+      const current = ref.safeParse(info.model)
+      if (
+        current.success &&
+        !sameModel(format(current.data), state.model) &&
+        !sameModel(format(current.data), state.attempted[0])
+      ) {
+        // A model change outside the wrapped Ensemble path is also explicit.
+        await this.clear(state)
+        return
+      }
+      if (
+        (!current.success || !sameModel(format(current.data), state.model)) &&
+        !(await this.switchManaged(state, state.model))
+      )
+        return
+      let available: readonly string[]
+      try {
+        available = await this.r.available()
+      } catch {
+        await this.r.audit.record({
+          session_id: e.sessionID,
+          trigger: "prompt",
+          decision_type: "model-fallback",
+          decision: state.tier,
+          selected_model: state.model,
+          baseline: state.tier,
+          fallback_used: false,
+          outcome: "catalog-unavailable",
+          latency_ms: 0,
+        })
+        return
+      }
+      if (includesModel(available, state.model)) return
+      let next
+      try {
+        next = this.r.models.select(available, state.tier, {
+          scope: state.scope,
+          exclude: state.attempted,
+          sameTier: true,
+        })
+      } catch {
+        return // No alternate: retain the native model-resolution error.
+      }
+      const previousModel = state.model
+      if (!(await this.switchManaged(state, next.model))) return
+      state.model = next.model
+      state.attempted.push(next.model)
+      await this.persist(e.sessionID, state)
+      await this.r.audit.record({
+        session_id: e.sessionID,
+        trigger: "prompt",
+        decision_type: "model-fallback",
+        decision: next.tier,
+        selected_model: next.model,
+        previous_model: previousModel,
+        baseline: state.tier,
+        fallback_used: true,
+        outcome: "catalog-model-unavailable",
+        latency_ms: 0,
+      })
+    })
+    await this.ctx.session.hook("http.request", async (e) => {
+      if (e.kind === "primary" && this.sessions.has(e.sessionID))
+        this.requests.set(e.sessionID, {
+          model: format(e.model),
+          responded: false,
+        })
+      if (this.requests.size > 512)
+        this.requests.delete(this.requests.keys().next().value!)
+    })
+    await this.ctx.session.hook("http.response", async (e) => {
+      const request = this.requests.get(e.sessionID)
+      if (
+        e.kind === "primary" &&
+        request &&
+        sameModel(request.model, format(e.model))
+      )
+        request.responded = true
+    })
+    await this.ctx.session.hook("retry", async (e) => {
+      const started = Date.now()
+      const state = await this.sessionState(e.sessionID)
+      if (!state) return
+      const current = format(e.model)
+      if (!isModelUnavailable(e.error)) return
+      const request = this.requests.get(e.sessionID)
+      const beforeResponse =
+        request && sameModel(request.model, current) && !request.responded
+      if (e.error.status === undefined && !beforeResponse) return
+      if (!sameModel(current, state.model)) {
+        if (!sameModel(current, state.attempted[0])) {
+          await this.clear(state)
+          return
+        }
+        if (!(await this.switchManaged(state, state.model))) {
+          e.decision = { retry: false }
+          return
+        }
+        e.decision = { retry: true, delay: 0 }
+        return
+      }
+      let available: readonly string[]
+      try {
+        available = await this.r.available()
+      } catch {
+        await this.r.audit.record({
+          session_id: e.sessionID,
+          trigger: "runtime",
+          decision_type: "model-fallback",
+          decision: state.tier,
+          selected_model: state.model,
+          baseline: state.tier,
+          fallback_used: false,
+          outcome: "catalog-unavailable",
+          latency_ms: Date.now() - started,
+        })
+        return
+      }
+      let next
+      try {
+        next = this.r.models.select(available, state.tier, {
+          scope: state.scope,
+          exclude: state.attempted,
+          sameTier: true,
+        })
+      } catch {
+        e.decision = { retry: false }
+        await this.r.audit.record({
+          session_id: e.sessionID,
+          trigger: "runtime",
+          decision_type: "model-fallback",
+          decision: state.tier,
+          selected_model: state.model,
+          baseline: state.tier,
+          fallback_used: true,
+          outcome: "model-fallback-exhausted",
+          latency_ms: Date.now() - started,
+        })
+        return
+      }
+      const previousModel = state.model
+      let switched: boolean
+      try {
+        switched = await this.switchManaged(state, next.model)
+      } catch {
+        e.decision = { retry: false }
+        await this.r.audit.record({
+          session_id: e.sessionID,
+          trigger: "runtime",
+          decision_type: "model-fallback",
+          decision: state.tier,
+          selected_model: state.model,
+          previous_model: previousModel,
+          baseline: state.tier,
+          fallback_used: true,
+          outcome: "model-switch-failed",
+          latency_ms: Date.now() - started,
+        })
+        return
+      }
+      if (!switched) {
+        e.decision = { retry: false }
+        return
+      }
+      state.model = next.model
+      state.attempted.push(next.model)
+      await this.persist(e.sessionID, state)
+      await this.r.audit.record({
+        session_id: e.sessionID,
+        trigger: "runtime",
+        decision_type: "model-fallback",
+        decision: next.tier,
+        selected_model: next.model,
+        previous_model: previousModel,
+        baseline: state.tier,
+        fallback_used: true,
+        outcome: "runtime-model-unavailable",
+        latency_ms: Date.now() - started,
+      })
+      const finalRelease = await this.releaseFor(state)
+      if (finalRelease) {
+        await this.applyRelease(state, finalRelease)
+        e.decision = { retry: false }
+        return
+      }
+      const retryAfter = e.error.retryAfterMs ?? 0
+      e.decision = {
+        retry: true,
+        delay: Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : 0,
+      }
+    })
+  }
+}

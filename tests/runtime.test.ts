@@ -1,0 +1,839 @@
+import { expect, test } from "bun:test"
+import type { Plugin } from "@opencode/plugin"
+import { config } from "../src/config"
+import { ModelPool } from "../src/routing/model"
+import type { Router, RoutingDecision } from "../src/routing/strategic"
+import { isModelUnavailable, ModelRuntime } from "../src/runtime"
+import type { Entry } from "../src/telemetry"
+
+const model = (id: string) => {
+  const [providerID, modelID] = id.split("/")
+  return { providerID, id: modelID }
+}
+const decision = (source: RoutingDecision["source"] = "fallback") => ({
+  trigger: "spawn",
+  tier: "fast" as const,
+  model: "p/a",
+  source,
+  parallel: false,
+  worktree: false,
+  reviewLevel: "none" as const,
+  planning: false,
+  reason: "test",
+})
+function fixture() {
+  const c = config({ models: { fast: ["p/a", "p/b"], strong: ["p/c"] } })
+  const rows: Entry[] = []
+  let available = ["p/a", "p/b", "p/c"]
+  const r = {
+    models: new ModelPool(c),
+    available: async () => available,
+    audit: {
+      record: async (row: Entry) => {
+        rows.push(row)
+      },
+    },
+  }
+  const hooks = new Map<string, (event: any) => Promise<void>>()
+  const info: any = {
+    parentID: "lead",
+    model: model("p/a"),
+    metadata: {},
+  }
+  const switches: string[] = []
+  const store = new Map<string, unknown>()
+  let memberStatus = "busy"
+  const teamMessage: any = {
+    execute: async ({ model }: { model?: string }) => {
+      if (model && !model.includes("/")) throw new Error("invalid model")
+      if (model && memberStatus === "shutdown")
+        throw new Error("member shutdown")
+    },
+  }
+  const ctx = {
+    location: { project: { id: "project" } },
+    storage: {
+      get: async (key: string) => store.get(key),
+      set: async (key: string, value: unknown) => store.set(key, value),
+      remove: async (key: string) => void store.delete(key),
+      scan: async ({ prefix }: { prefix: string }) => ({
+        entries: [...store]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, value]) => ({ key, value })),
+      }),
+    },
+    tool: {
+      transform: (fn: Function) =>
+        fn({
+          update: (_name: string, edit: Function) => edit(teamMessage),
+        }),
+    },
+    session: {
+      hook: async (name: string, cb: (event: any) => Promise<void>) =>
+        hooks.set(name, cb),
+      get: async () => info,
+      switchModel: async ({
+        model,
+      }: {
+        model: { providerID: string; id: string }
+      }) => {
+        const id = `${model.providerID}/${model.id}`
+        switches.push(id)
+        info.model = model
+      },
+      update: async ({ metadata }: { metadata: unknown }) => {
+        info.metadata = metadata
+      },
+    },
+  }
+  const runtime = new ModelRuntime(
+    ctx as unknown as Plugin.Context,
+    r as unknown as Router,
+  )
+  return {
+    runtime,
+    hooks,
+    info,
+    switches,
+    rows,
+    ctx,
+    r,
+    store,
+    teamMessage,
+    setMemberStatus: (status: string) => (memberStatus = status),
+    setAvailable: (models: string[]) => (available = models),
+  }
+}
+
+test("runtime failover tries each router-selected model once and survives Ensemble reassertion", async () => {
+  const { runtime, hooks, info, switches, rows } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  const prompt = (text = "continue") =>
+    hooks.get("prompt")!({ sessionID: "child", prompt: { text } })
+  await prompt('You are "worker"\nYour task:\nDocumentation')
+  expect(runtime.snapshot("child")).toMatchObject({
+    scope: "lead",
+    tier: "fast",
+    model: "p/a",
+    attempted: ["p/a"],
+  })
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "unavailable", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: true, delay: 0 })
+  expect(info.model).toEqual(model("p/b"))
+  expect(runtime.snapshot("child")?.attempted).toEqual(["p/a", "p/b"])
+  expect(rows.at(-1)).toMatchObject({
+    decision_type: "model-fallback",
+    selected_model: "p/b",
+    previous_model: "p/a",
+    outcome: "runtime-model-unavailable",
+  })
+  info.model = model("p/a")
+  await prompt()
+  expect(info.model).toEqual(model("p/b"))
+  const exhausted: any = {
+    sessionID: "child",
+    model: model("p/b"),
+    error: { type: "provider.rate-limit", message: "limited", status: 429 },
+    decision: { retry: true, delay: 100 },
+  }
+  await hooks.get("retry")!(exhausted)
+  expect(exhausted.decision).toEqual({ retry: false })
+  expect(info.model).toEqual(model("p/b"))
+  expect(rows.at(-1)).toMatchObject({ outcome: "model-fallback-exhausted" })
+  expect(switches).toEqual(["p/b", "p/b"])
+  info.model = model("p/c")
+  await prompt()
+  expect(runtime.snapshot("child")).toBeUndefined()
+  expect(switches).toEqual(["p/b", "p/b"])
+})
+
+test("prompt replaces a catalog-disabled model before model resolution", async () => {
+  const { runtime, hooks, info, switches, rows, setAvailable } = fixture()
+  setAvailable(["p/b"])
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(info.model).toEqual(model("p/b"))
+  expect(runtime.snapshot("child")?.attempted).toEqual(["p/a", "p/b"])
+  expect(switches).toEqual(["p/b"])
+  expect(rows.at(-1)).toMatchObject({
+    trigger: "prompt",
+    selected_model: "p/b",
+    previous_model: "p/a",
+    outcome: "catalog-model-unavailable",
+  })
+})
+
+test("transport failover is limited to failures before response streaming", async () => {
+  const { runtime, hooks, switches } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const failure = () => ({
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.transport", message: "socket hang up" },
+    decision: { retry: false },
+  })
+  const unobserved: any = failure()
+  await hooks.get("retry")!(unobserved)
+  expect(unobserved.decision).toEqual({ retry: false })
+  await hooks.get("http.request")!({
+    sessionID: "child",
+    kind: "primary",
+    model: model("p/a"),
+  })
+  const beforeResponse: any = failure()
+  await hooks.get("retry")!(beforeResponse)
+  expect(beforeResponse.decision).toEqual({ retry: true, delay: 0 })
+  expect(switches).toEqual(["p/b"])
+  await hooks.get("http.request")!({
+    sessionID: "child",
+    kind: "primary",
+    model: model("p/b"),
+  })
+  await hooks.get("http.response")!({
+    sessionID: "child",
+    kind: "primary",
+    model: model("p/b"),
+  })
+  const afterResponse: any = {
+    ...failure(),
+    model: model("p/b"),
+  }
+  await hooks.get("retry")!(afterResponse)
+  expect(afterResponse.decision).toEqual({ retry: false })
+  expect(switches).toEqual(["p/b"])
+})
+
+test("a separate worktree plugin instance restores runtime state from storage", async () => {
+  const { runtime, hooks, ctx, r, info } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const worktree = new ModelRuntime(
+    ctx as unknown as Plugin.Context,
+    r as unknown as Router,
+  )
+  await worktree.setup()
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: true, delay: 0 })
+  expect(info.model).toEqual(model("p/b"))
+  expect(worktree.snapshot("child")?.attempted).toEqual(["p/a", "p/b"])
+})
+
+test("OpenCode's implicit default variant does not clear managed state", async () => {
+  const { runtime, hooks, info } = fixture()
+  info.model = { ...model("p/a"), variant: "default" }
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(runtime.snapshot("child")).toMatchObject({ model: "p/a" })
+})
+
+test.each(["p/a", "p/b"])(
+  "an explicit team_message change to %s disables runtime management",
+  async (target) => {
+    const { runtime, hooks, info, switches, rows, teamMessage, ctx, r } =
+      fixture()
+    await runtime.register("lead", "worker", decision())
+    await runtime.setup()
+    await hooks.get("prompt")!({
+      sessionID: "child",
+      prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+    })
+    await hooks.get("retry")!({
+      sessionID: "child",
+      model: model("p/a"),
+      error: { type: "provider.internal", message: "down", status: 503 },
+      decision: { retry: false },
+    })
+    expect(info.model).toEqual(model("p/b"))
+    expect(rows).toHaveLength(1)
+    const managedPrompt = hooks.get("prompt")!
+    const worktree = new ModelRuntime(
+      ctx as unknown as Plugin.Context,
+      r as unknown as Router,
+    )
+    await worktree.setup()
+    await teamMessage.execute(
+      { to: "worker", model: target },
+      { sessionID: "lead" },
+    )
+    expect(runtime.snapshot("child")).toBeUndefined()
+    info.model = model(target)
+    await managedPrompt({
+      sessionID: "child",
+      prompt: { text: "continue" },
+    })
+    expect(info.model).toEqual(model(target))
+    expect(switches).toEqual(["p/b", target])
+    const event: any = {
+      sessionID: "child",
+      model: model(target),
+      error: { type: "provider.internal", message: "down", status: 503 },
+      decision: { retry: false },
+    }
+    await hooks.get("retry")!(event)
+    expect(event.decision).toEqual({ retry: false })
+    expect(rows).toHaveLength(1)
+  },
+)
+
+test("an explicit change before the first prompt invalidates pending registration", async () => {
+  const { runtime, hooks, switches, teamMessage } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await teamMessage.execute(
+    { to: "worker", model: "p/a" },
+    { sessionID: "lead" },
+  )
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(runtime.snapshot("child")).toBeUndefined()
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: false })
+  expect(switches).toEqual([])
+})
+
+test("a new registration is not blocked by the previous member's release", async () => {
+  const { runtime, hooks, teamMessage } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await teamMessage.execute(
+    { to: "worker", model: "p/a" },
+    { sessionID: "lead" },
+  )
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({
+    sessionID: "replacement",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(runtime.snapshot("replacement")).toMatchObject({
+    model: "p/a",
+    attempted: ["p/a"],
+  })
+})
+
+test("a delayed older persist cannot erase a newer release", async () => {
+  const { runtime, hooks, teamMessage } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const stale = { ...runtime.snapshot("child")!, revision: 0 }
+  await teamMessage.execute(
+    { to: "worker", model: "p/a" },
+    { sessionID: "lead" },
+  )
+  await (runtime as any).persist("child", stale)
+  expect(await (runtime as any).sessionState("child")).toBeUndefined()
+  expect(runtime.snapshot("child")).toBeUndefined()
+})
+
+test.each(["retry", "prompt"])(
+  "a delayed %s switch cannot outrank an explicit release",
+  async (kind) => {
+    const { runtime, hooks, info, ctx, teamMessage, setAvailable } = fixture()
+    await runtime.register("lead", "worker", decision())
+    await runtime.setup()
+    await hooks.get("prompt")!({
+      sessionID: "child",
+      prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+    })
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    let pause = true
+    const original = ctx.session.switchModel
+    ctx.session.switchModel = async (options: any) => {
+      if (pause) {
+        started.resolve()
+        await resume.promise
+      }
+      return original(options)
+    }
+    let operation: Promise<void>
+    let event: any
+    if (kind === "retry") {
+      event = {
+        sessionID: "child",
+        model: model("p/a"),
+        error: { type: "provider.internal", message: "down", status: 503 },
+        decision: { retry: false },
+      }
+      operation = hooks.get("retry")!(event)
+    } else {
+      setAvailable(["p/b"])
+      operation = hooks.get("prompt")!({
+        sessionID: "child",
+        prompt: { text: "continue" },
+      })
+    }
+    await started.promise
+    pause = false
+    await teamMessage.execute(
+      { to: "worker", model: "p/a" },
+      { sessionID: "lead" },
+    )
+    resume.resolve()
+    await operation
+    expect(info.model).toEqual(model("p/a"))
+    expect(runtime.snapshot("child")).toBeUndefined()
+    expect(await (runtime as any).sessionState("child")).toBeUndefined()
+    if (kind === "retry") expect(event.decision).toEqual({ retry: false })
+  },
+)
+
+test("the latest explicit choice wins while an older retry waits for the catalog", async () => {
+  const { runtime, hooks, r, info, teamMessage } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  r.available = async () => {
+    started.resolve()
+    await resume.promise
+    return ["p/a", "p/b", "p/c"]
+  }
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: true, delay: 100 },
+  }
+  const operation = hooks.get("retry")!(event)
+  await started.promise
+  await teamMessage.execute(
+    { to: "worker", model: "p/b" },
+    { sessionID: "lead" },
+  )
+  await teamMessage.execute(
+    { to: "worker", model: "p/c" },
+    { sessionID: "lead" },
+  )
+  resume.resolve()
+  await operation
+  expect(event.decision).toEqual({ retry: false })
+  expect(info.model).toEqual(model("p/c"))
+  expect(runtime.snapshot("child")).toBeUndefined()
+})
+
+test("an explicit choice during the first worktree prompt survives handoff", async () => {
+  const lead = fixture(), child = fixture()
+  child.ctx.storage = lead.ctx.storage
+  await lead.runtime.setup()
+  await child.runtime.setup()
+  await lead.runtime.register("lead", "worker", decision())
+  const removed = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  const remove = child.ctx.storage.remove
+  let pause = true
+  child.ctx.storage.remove = async (key) => {
+    await remove(key)
+    if (pause && key.startsWith("runtime-v1-")) {
+      pause = false
+      removed.resolve()
+      await resume.promise
+    }
+  }
+  const prompt = child.hooks.get("prompt")!({
+    sessionID: "child", prompt: { text: 'You are "worker"\nYour task:\nDocs' },
+  })
+  await removed.promise
+  try {
+    await lead.teamMessage.execute({ to: "worker", model: "p/a" }, { sessionID: "lead" })
+  } finally {
+    resume.resolve()
+  }
+  await prompt
+  const failure = {
+    sessionID: "child", model: model("p/a"),
+    error: { status: 503, message: "unavailable" }, decision: { retry: false },
+  }
+  await child.hooks.get("retry")!(failure)
+  expect(failure.decision).toEqual({ retry: false })
+  expect(child.info.model).toEqual(model("p/a"))
+  expect(child.runtime.snapshot("child")).toBeUndefined()
+})
+
+test("a model update with empty text uses Ensemble's model-only path once", async () => {
+  const { runtime, teamMessage } = fixture()
+  const calls: unknown[] = []
+  teamMessage.execute = async (input: { model?: string; text?: string }) => {
+    calls.push(input)
+    return input.model && !input.text ? "model updated" : "message delivered"
+  }
+  await runtime.setup()
+  const input = { to: "worker", model: "p/a", text: "", force: true }
+  expect(await teamMessage.execute(input, { sessionID: "lead" })).toBe("model updated")
+  expect(calls).toEqual([input])
+})
+
+test("model reassertion does not retry authorization or post-response failures", async () => {
+  const { runtime, hooks, info, switches } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const unavailable: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(unavailable)
+  expect(info.model).toEqual(model("p/b"))
+  info.model = model("p/a")
+  const unauthorized: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.invalid-request", message: "unauthorized", status: 401 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(unauthorized)
+  expect(unauthorized.decision).toEqual({ retry: false })
+  expect(switches).toEqual(["p/b"])
+  await hooks.get("http.request")!({
+    sessionID: "child",
+    kind: "primary",
+    model: model("p/a"),
+  })
+  await hooks.get("http.response")!({
+    sessionID: "child",
+    kind: "primary",
+    model: model("p/a"),
+  })
+  const afterResponse: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.transport", message: "socket hang up" },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(afterResponse)
+  expect(afterResponse.decision).toEqual({ retry: false })
+  expect(switches).toEqual(["p/b"])
+})
+
+test("a catalog read failure is not reported as model-pool exhaustion", async () => {
+  const { runtime, hooks, r, rows } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  r.available = async () => {
+    throw new Error("catalog offline")
+  }
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: true, delay: 100 },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: true, delay: 100 })
+  expect(rows.at(-1)).toMatchObject({
+    outcome: "catalog-unavailable",
+    fallback_used: false,
+  })
+})
+
+test("a message error after Ensemble's model update still releases management", async () => {
+  const { runtime, hooks, info, teamMessage } = fixture()
+  const calls: unknown[] = []
+  teamMessage.execute = async (input: any) => {
+    calls.push(input)
+    if (input.text === "approve") throw new Error("not in plan approval mode")
+  }
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  await expect(
+    teamMessage.execute(
+      { to: "worker", model: "p/a", text: "approve", approve: true },
+      { sessionID: "lead" },
+    ),
+  ).rejects.toThrow("plan approval")
+  expect(calls).toHaveLength(2)
+  expect(calls[0]).toMatchObject({ model: "p/a", text: undefined })
+  expect(calls[1]).toMatchObject({ model: undefined, text: "approve" })
+  expect(info.model).toEqual(model("p/a"))
+  expect(runtime.snapshot("child")).toBeUndefined()
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: false })
+})
+
+test("an abandoned change marker expires without disabling a new generation", async () => {
+  const { runtime, hooks, ctx } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const marker = (runtime as any).changeKey("lead", "worker", "crashed")
+  await ctx.storage.set(marker, { model: "p/a", started: 1 })
+  expect(await (runtime as any).changing("lead", "worker")).toBe(false)
+  expect(await ctx.storage.get(marker)).toBeUndefined()
+  expect(await (runtime as any).sessionState("child")).toMatchObject({
+    model: "p/a",
+  })
+})
+
+test.each(["prompt-reassert", "retry-reassert"])(
+  "a delayed managed reassertion in %s cannot overwrite an explicit model",
+  async (kind) => {
+    const { runtime, hooks, info, ctx, teamMessage } = fixture()
+    await runtime.register("lead", "worker", decision())
+    await runtime.setup()
+    await hooks.get("prompt")!({
+      sessionID: "child",
+      prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+    })
+    await hooks.get("retry")!({
+      sessionID: "child",
+      model: model("p/a"),
+      error: { type: "provider.internal", message: "down", status: 503 },
+      decision: { retry: false },
+    })
+    expect(info.model).toEqual(model("p/b"))
+    info.model = model("p/a")
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    let pause = true
+    const original = ctx.session.switchModel
+    ctx.session.switchModel = async (options: any) => {
+      if (pause) {
+        started.resolve()
+        await resume.promise
+      }
+      return original(options)
+    }
+    let operation: Promise<void>
+    let event: any
+    if (kind === "retry-reassert") {
+      event = {
+        sessionID: "child",
+        model: model("p/a"),
+        error: { type: "provider.internal", message: "down", status: 503 },
+        decision: { retry: true, delay: 100 },
+      }
+      operation = hooks.get("retry")!(event)
+    } else {
+      operation = hooks.get("prompt")!({
+        sessionID: "child",
+        prompt: { text: "continue" },
+      })
+    }
+    await started.promise
+    pause = false
+    await teamMessage.execute(
+      { to: "worker", model: "p/a" },
+      { sessionID: "lead" },
+    )
+    resume.resolve()
+    await operation
+    expect(info.model).toEqual(model("p/a"))
+    expect(runtime.snapshot("child")).toBeUndefined()
+    expect(await (runtime as any).sessionState("child")).toBeUndefined()
+    if (kind === "retry-reassert")
+      expect(event.decision).toEqual({ retry: false })
+  },
+)
+
+test("a release during failover audit prevents the retry decision", async () => {
+  const { runtime, hooks, r, rows, info, teamMessage } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  r.audit.record = async (row: Entry) => {
+    started.resolve()
+    await resume.promise
+    rows.push(row)
+  }
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: true, delay: 100 },
+  }
+  const operation = hooks.get("retry")!(event)
+  await started.promise
+  await teamMessage.execute(
+    { to: "worker", model: "p/a" },
+    { sessionID: "lead" },
+  )
+  resume.resolve()
+  await operation
+  expect(event.decision).toEqual({ retry: false })
+  expect(info.model).toEqual(model("p/a"))
+  expect(runtime.snapshot("child")).toBeUndefined()
+})
+
+test("a rejected concurrent change cannot remove another call's marker", async () => {
+  const { runtime, hooks, teamMessage } = fixture()
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  teamMessage.execute = async ({ model }: { model: string }) => {
+    if (model === "bad") throw new Error("invalid")
+    started.resolve()
+    await release.promise
+  }
+  await runtime.register("lead", "worker", decision())
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  const valid = teamMessage.execute(
+    { to: "worker", model: "p/a" },
+    { sessionID: "lead" },
+  )
+  await started.promise
+  await expect(
+    teamMessage.execute(
+      { to: "worker", model: "bad" },
+      { sessionID: "lead" },
+    ),
+  ).rejects.toThrow("invalid")
+  expect(await (runtime as any).changing("lead", "worker")).toBe(true)
+  expect(await (runtime as any).sessionState("child")).toBeUndefined()
+  release.resolve()
+  await valid
+  expect(await (runtime as any).changing("lead", "worker")).toBe(false)
+})
+
+test.each(["invalid", "shutdown"])(
+  "a rejected model change (%s) preserves runtime management",
+  async (kind) => {
+    const { runtime, hooks, teamMessage, setMemberStatus } = fixture()
+    await runtime.register("lead", "worker", decision())
+    await runtime.setup()
+    await hooks.get("prompt")!({
+      sessionID: "child",
+      prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+    })
+    if (kind === "shutdown") setMemberStatus("shutdown")
+    await expect(
+      teamMessage.execute(
+        { to: "worker", model: kind === "invalid" ? "bad" : "p/b" },
+        { sessionID: "lead" },
+      ),
+    ).rejects.toThrow()
+    expect(runtime.snapshot("child")).toMatchObject({ model: "p/a" })
+    const event: any = {
+      sessionID: "child",
+      model: model("p/a"),
+      error: { type: "provider.internal", message: "down", status: 503 },
+      decision: { retry: false },
+    }
+    await hooks.get("retry")!(event)
+    expect(event.decision).toEqual({ retry: true, delay: 0 })
+  },
+)
+
+test("expired pending bindings are removed from shared storage", async () => {
+  const { runtime, hooks, store } = fixture()
+  await runtime.register("lead", "worker", decision())
+  for (const value of store.values())
+    if (typeof value === "object" && value)
+      (value as { created: number }).created = 0
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(runtime.snapshot("child")).toBeUndefined()
+  expect([...store.keys()].filter((key) => key.startsWith("runtime-v1-"))).toEqual(
+    [],
+  )
+})
+
+test("explicit models are never bound or replaced by runtime failover", async () => {
+  const { runtime, hooks, switches, rows } = fixture()
+  await runtime.register("lead", "worker", decision())
+  await runtime.register("lead", "worker", decision("user"))
+  await runtime.setup()
+  await hooks.get("prompt")!({
+    sessionID: "child",
+    prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
+  })
+  expect(runtime.snapshot("child")).toBeUndefined()
+  const event: any = {
+    sessionID: "child",
+    model: model("p/a"),
+    error: { type: "provider.internal", message: "down", status: 503 },
+    decision: { retry: false },
+  }
+  await hooks.get("retry")!(event)
+  expect(event.decision).toEqual({ retry: false })
+  expect(switches).toEqual([])
+  expect(rows).toEqual([])
+})
+
+test("model error classification excludes cancellation, auth and task errors", () => {
+  expect(isModelUnavailable({ message: "missing", status: 404 })).toBe(true)
+  expect(isModelUnavailable({ message: "limited", status: 429 })).toBe(true)
+  expect(isModelUnavailable({ message: "down", status: 503 })).toBe(true)
+  expect(
+    isModelUnavailable({ type: "provider.transport", message: "transport" }),
+  ).toBe(true)
+  expect(isModelUnavailable({ message: "unauthorized", status: 401 })).toBe(false)
+  expect(isModelUnavailable({ message: "bad request", status: 400 })).toBe(false)
+  expect(isModelUnavailable({ message: "request aborted" })).toBe(false)
+})
