@@ -2,7 +2,7 @@
 
 An OpenCode V2 server plugin that chooses a coding model for each teammate spawned by [OpenCode Ensemble](https://github.com/hueyexe/opencode-ensemble). It uses [Jev](https://docs.typesafe.ai/) through the OpenRouter Decisions API to assess a task, then passes an actual `provider/model` ID to `team_spawn`, including calls made through Code Mode. No separate router service is required.
 
-**По-русски:** [как настроить модели, дать первую задачу и обновить плагин с возможностью отката](docs/usage.ru.md).
+[Operator guide: configure models, run your first task, and update or roll back the plugin](docs/usage.md).
 
 ## Why route at spawn?
 
@@ -50,7 +50,7 @@ The pinned SDK combination is **OpenCode Plugin 2.3.2 and Ensemble 0.21.5**. The
 
 5. In OpenCode, try: *“Show `jev_status`. Create an Ensemble team and spawn a builder to fix the broken README links. Let the router choose the model.”* Check that `available` contains your models, then compare `selected_model` in `jev_decisions` with the child session's model.
 
-**Git installation and updates:** To use a commit available on the remote, replace `FULL_COMMIT_SHA` in `opencode plugin add 'github:allcupsnotinprivate/opencode-ensemble-jev#FULL_COMMIT_SHA'`. Use this **instead of** the local directory entry. For a local checkout, update the checkout and reinstall from the lockfile; for a pinned Git installation, change the SHA in the existing `plugins` entry. `opencode plugin update` skips both local directories and exact commits. See the [update and rollback instructions](docs/usage.ru.md#update). The router is not published to npm.
+**Git installation and updates:** To use a commit available on the remote, replace `FULL_COMMIT_SHA` in `opencode plugin add 'github:allcupsnotinprivate/opencode-ensemble-jev#FULL_COMMIT_SHA'`. Use this **instead of** the local directory entry. For a local checkout, update the checkout and reinstall from the lockfile; for a pinned Git installation, change the SHA in the existing `plugins` entry. `opencode plugin update` skips both local directories and exact commits. See the [update and rollback instructions](docs/usage.md#update). The router is not published to npm.
 
 ## Routing behavior
 
@@ -132,4 +132,4 @@ npm pack --dry-run
 
 The end-to-end tests require `opencode` on `PATH`. They use a temporary home directory, Git repository and local model endpoint, with no paid API calls. To run the optional, billable live check, set `OPENROUTER_API_KEY` and run `bun tests/live/openrouter.ts`.
 
-Further reading: [architecture and source map](docs/architecture.md) · [compatibility evidence, known limits and next steps](docs/compatibility.md) (both in Russian). License: [MIT](LICENSE).
+Further reading: [architecture and source map](docs/architecture.md) · [compatibility evidence, known limits and next steps](docs/compatibility.md). License: [MIT](LICENSE).
