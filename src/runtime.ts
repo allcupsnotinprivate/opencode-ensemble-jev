@@ -48,6 +48,18 @@ const key = (session: string, name: string) => `${session}\0${name}`
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex").slice(0, 32)
 
+// Explicit model commands originate at the lead. Serialize the entire native
+// update, session switch and delivery for a member, not unrelated teammates.
+const memberChanges = new Map<string, Promise<void>>()
+const wrappedExecutors = new WeakSet<Function>()
+async function ordered<T>(key: string, operation: () => Promise<T>) {
+  const result = (memberChanges.get(key) ?? Promise.resolve()).then(operation)
+  const tail = result.then(() => {}, () => {})
+  memberChanges.set(key, tail)
+  try { return await result }
+  finally { if (memberChanges.get(key) === tail) memberChanges.delete(key) }
+}
+
 export function isModelUnavailable(error: {
   type?: string
   message: string
@@ -406,6 +418,7 @@ export class ModelRuntime {
       released: Date.now(), generation, model, ...(session ? { session } : {}),
     })
     await this.cancel(scope, name)
+    return session
   }
 
   private async sessionState(session: string) {
@@ -466,6 +479,7 @@ export class ModelRuntime {
     await this.ctx.tool.transform((editor) =>
       editor.update("team_message", (def) => {
         const execute = def.execute
+        if (wrappedExecutors.has(execute)) return
         def.execute = async (input, context) => {
           const parsed = z
             .object({
@@ -478,50 +492,53 @@ export class ModelRuntime {
             if (input.model === undefined) await this.rememberDelivery(context.sessionID, input)
             return execute(input, context)
           }
-          const owner = crypto.randomUUID()
-          const settle = async () => {
-            const session = await this.releaseMember(
-              context.sessionID,
-              parsed.data.to,
-              parsed.data.model,
-            )
-            if (session) await this.switchModel(session, parsed.data.model)
-          }
-          await this.ctx.storage.set(
-            this.changeKey(context.sessionID, parsed.data.to, owner),
-            { model: parsed.data.model, started: Date.now() },
-          )
-          try {
-            if (!parsed.data.text) {
-              const result = await execute(input, context)
-              await settle()
-              return result
-            }
-            // Ensemble updates the member model before delivering/validating the
-            // message. Separate those phases so a later message error cannot
-            // leave the router managing a model the lead explicitly replaced.
-            await execute(
-              {
-                ...input,
-                text: undefined,
-                approve: undefined,
-                reject: undefined,
-                force: undefined,
-              },
-              context,
-            )
-            await settle()
-            return execute({ ...input, model: undefined }, context)
-          } finally {
-            try {
-              await this.ctx.storage.remove(
-                this.changeKey(context.sessionID, parsed.data.to, owner),
+          return ordered(this.memberKey(context.sessionID, parsed.data.to), async () => {
+            const owner = crypto.randomUUID()
+            const settle = async () => {
+              const session = await this.releaseMember(
+                context.sessionID,
+                parsed.data.to,
+                parsed.data.model,
               )
-            } catch {
-              /* A stale change marker only conservatively disables management. */
+              if (session) await this.switchModel(session, parsed.data.model)
             }
-          }
+            await this.ctx.storage.set(
+              this.changeKey(context.sessionID, parsed.data.to, owner),
+              { model: parsed.data.model, started: Date.now() },
+            )
+            try {
+              if (!parsed.data.text) {
+                const result = await execute(input, context)
+                await settle()
+                return result
+              }
+              // Ensemble updates the member model before delivering/validating the
+              // message. Separate those phases so a later message error cannot
+              // leave the router managing a model the lead explicitly replaced.
+              await execute(
+                {
+                  ...input,
+                  text: undefined,
+                  approve: undefined,
+                  reject: undefined,
+                  force: undefined,
+                },
+                context,
+              )
+              await settle()
+              return await execute({ ...input, model: undefined }, context)
+            } finally {
+              try {
+                await this.ctx.storage.remove(
+                  this.changeKey(context.sessionID, parsed.data.to, owner),
+                )
+              } catch {
+                /* A stale change marker only conservatively disables management. */
+              }
+            }
+          })
         }
+        wrappedExecutors.add(def.execute)
       }),
     )
     await this.ctx.session.hook("prompt", async (e) => {

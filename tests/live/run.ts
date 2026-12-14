@@ -135,8 +135,6 @@ const server = Bun.serve({
     let direct: undefined | { name: string; args: object }
     if (explicitChange && action?.includes('model:"fixture/fast"'))
       explicitRequested = true
-    if (explicitRequested && primary && body.model === "fast")
-      explicitChanged.resolve()
     if (!probe && primary && body.model !== "lead") {
       const n = childSteps.get(body.model) ?? 0
       childSteps.set(body.model, n + 1)
@@ -162,6 +160,12 @@ return "Board complete"`
         action =
           'return await tools.team_message({to:"lead",text:"<task-result><status>completed</status><summary>fixture complete</summary></task-result>"})'
       } else if (body.model === firstModel) firstReported.resolve()
+      else if (explicitRequested && body.model === "fast") {
+        // The first fast request reports completion via a tool; the next
+        // finishes the turn. Only then can we test whether an empty message
+        // starts another turn (rather than changing one already in flight).
+        explicitChanged.resolve()
+      }
     }
     if (explicitChange && (action?.includes("team_shutdown") || action?.includes('model:"fixture/balanced"')))
       await Promise.race([explicitChanged.promise, Bun.sleep(4000)])
