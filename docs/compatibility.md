@@ -35,6 +35,8 @@ Additional checks covered task-specific review instructions in the lead's reques
 
 ## Known limits
 
+- **Dependency overrides:** Use the repository root and `bun install --frozen-lockfile` for the tested dependency tree. The overrides select patched transitive packages, including the legacy SDK's beta Effect dependency without replacing the V2 SDK's stable Effect. Package managers normally apply only the consumer root's overrides; separately installed Ensemble and the OpenCode binary have independent dependency trees. Audit those installations separately.
+
 - **Live API evidence:** `tests/live/openrouter.ts` used a real key. The Decisions API accepted a batch of `choice`, `score`, and `noul` questions for `typesafe/jev-1.13`. For a synthetic documentation task it returned `fast`, confidence `0.98`, and `usage.cost` of $0.00002415. The Ensemble end-to-end test uses a test transport. One live request does not establish routing accuracy.
 - **Failover:** Selection normally happens at spawn. Runtime failover calls `switchModel` from the retry hook in the same router-selected session. It handles eligible initial HTTP errors and pre-response transport failures or timeouts. After streaming begins, transport failures follow the host retry policy to avoid duplicating tool calls. The catalog can rule out a known `provider.no-route`; it cannot guarantee provider initialization. The hook treats any explicit `model` argument as a user selection because it cannot tell who supplied it.
 - **Deployment:** Both plugins must be active in the specified order at the relevant location. Use global settings or commit the project configuration. The worktree check is not a Git sandbox or a defense against arbitrary user code.
