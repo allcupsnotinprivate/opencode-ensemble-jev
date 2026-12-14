@@ -15,6 +15,7 @@ const explicitChange =
 const failover =
   process.argv.includes("--failover") || failover404 || explicitChange
 const rotation = process.argv.includes("--rotation")
+const reassert = process.argv.includes("--failover")
 const root = await realpath(await mkdtemp(join(tmpdir(), "jev-live-")))
 const repo = join(root, "repo")
 await mkdir(join(repo, ".opencode"), { recursive: true })
@@ -35,7 +36,9 @@ if (explicitChange)
     partialModelChange
       ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Approve this plan",approve:true,force:true})'
       : 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Continue after the explicit model change.",force:true})',
-  )
+   )
+if (reassert)
+  steps.splice(5, 0, 'return await tools.team_message({to:"second",text:"Confirm the fallback model.",force:true})')
 if (partialModelChange)
   steps.splice(
     6,
@@ -73,6 +76,7 @@ const childSteps = new Map<string, number>()
 let failedFast = false
 const firstReported = Promise.withResolvers<void>()
 const explicitChanged = Promise.withResolvers<void>()
+const followupModel = Promise.withResolvers<string>()
 let explicitRequested = false
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -84,6 +88,9 @@ const server = Bun.serve({
       messages?: unknown
     }
     const primary = body.tools?.some((t) => t.function.name === "execute")
+    if (reassert && primary && body.model !== "lead" &&
+        JSON.stringify(body.messages).includes("[Team message from lead]: Confirm the fallback model."))
+      followupModel.resolve(body.model)
     if (failover && primary && body.model === "fast" && !failedFast) {
       failedFast = true
       models.push(body.model)
@@ -157,6 +164,8 @@ return "Board complete"`
     }
     if (explicitChange && (action?.includes("team_shutdown") || action?.includes('model:"fixture/balanced"')))
       await Promise.race([explicitChanged.promise, Bun.sleep(4000)])
+    if (reassert && action?.includes("team_shutdown"))
+      await Promise.race([followupModel.promise, Bun.sleep(4000)])
     if (action?.includes("team_status")) {
       await Promise.race([firstReported.promise, Bun.sleep(4000)])
       const trees = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], {
@@ -405,6 +414,8 @@ try {
         ),
         "missing runtime model failover",
       )
+    if (reassert)
+      assert.equal(await Promise.race([followupModel.promise, Promise.resolve("missing")]), "fast-b")
     if (explicitChange) {
       if (partialModelChange)
         assert(
