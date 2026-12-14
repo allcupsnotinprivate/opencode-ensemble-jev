@@ -366,6 +366,22 @@ test("a delayed older persist cannot erase a newer release", async () => {
   expect(runtime.snapshot("child")).toBeUndefined()
 })
 
+test("a fresh instance restores the newest revision regardless of write order", async () => {
+  const { runtime, hooks, ctx, r } = fixture()
+  await runtime.setup()
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({
+    sessionID: "child", prompt: { text: 'You are "worker"\nYour task:\nDocs' },
+  })
+  const initial = runtime.snapshot("child")!
+  const latest = { ...initial, revision: initial.revision + 1,
+    model: "p/b", attempted: ["p/a", "p/b"] }
+  await (runtime as any).persist("child", latest)
+  await (runtime as any).persist("child", initial)
+  const fresh = new ModelRuntime(ctx as any, r as any)
+  expect(await (fresh as any).readState("child")).toMatchObject(latest)
+})
+
 test.each(["retry", "prompt"])(
   "a delayed %s switch cannot outrank an explicit release",
   async (kind) => {
