@@ -7,6 +7,7 @@ import { realpath } from "node:fs/promises"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { roleList } from "./routing/policy"
+import { isTeammate } from "./membership"
 const git = promisify(execFile)
 type Session = Awaited<ReturnType<Plugin.Context["session"]["get"]>>
 async function verifiedCheckout(child: Session, parent: Session) {
@@ -29,15 +30,17 @@ async function verifiedCheckout(child: Session, parent: Session) {
     // Missing or unverifiable checkout: leave the writer blocked.
   }
 }
-function isWriter(child: Session) {
-  if (!child.parentID || !child.title?.endsWith(" teammate)")) return false
+async function isWriter(ctx: Plugin.Context, sid: string, child: Session) {
+  if (!child.parentID) return false
   // Ensemble marks read-only teammates by denying both edit and shell.
   // Never assume a built-in agent name still has its original permissions.
   const denied = (action: string) =>
     child.permissions
       ?.filter((p) => p.action === action && p.resource === "*")
       .at(-1)?.effect === "deny"
-  return !(denied("edit") && denied("shell"))
+  if (denied("edit") && denied("shell")) return false
+  try { return await isTeammate(ctx, sid, child) }
+  catch { return true } // Cannot rule out a managed writer during a storage/RPC outage.
 }
 
 export const role = (s: unknown) => roleList.find((r) => r === s) ?? "build"
@@ -184,7 +187,7 @@ export async function ensemble(
   if (r.c.parallelism.requireWorktreeForWriters)
     await ctx.session.hook("prompt", async (e) => {
       const child = await ctx.session.get({ sessionID: e.sessionID })
-      if (!child.parentID || !isWriter(child)) return
+      if (!child.parentID || !(await isWriter(ctx, e.sessionID, child))) return
       const parent = await ctx.session.get({ sessionID: child.parentID })
       const checkout = await verifiedCheckout(child, parent)
       if (checkout && checkout.current === checkout.target) return
@@ -202,7 +205,7 @@ export async function ensemble(
   if (r.c.parallelism.requireWorktreeForWriters)
     await ctx.session.hook("context", async (e) => {
       const child = await ctx.session.get({ sessionID: e.sessionID })
-      if (!isWriter(child)) return
+      if (!(await isWriter(ctx, e.sessionID, child))) return
       const parent = await ctx.session.get({ sessionID: child.parentID! })
       const checkout = await verifiedCheckout(child, parent)
       if (
