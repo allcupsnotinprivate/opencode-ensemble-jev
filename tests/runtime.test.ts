@@ -787,17 +787,38 @@ test("a rejected concurrent change cannot remove another call's marker", async (
     { sessionID: "lead" },
   )
   await started.promise
-  await expect(
-    teamMessage.execute(
+  const rejected = teamMessage.execute(
       { to: "worker", model: "bad" },
       { sessionID: "lead" },
-    ),
-  ).rejects.toThrow("invalid")
+    ).then(() => "accepted", (err: Error) => err.message)
   expect(await (runtime as any).changing("lead", "worker")).toBe(true)
   expect(await (runtime as any).sessionState("child")).toBeUndefined()
   release.resolve()
   await valid
+  expect(await rejected).toBe("invalid")
   expect(await (runtime as any).changing("lead", "worker")).toBe(false)
+})
+
+test("overlapping accepted changes leave the last requested model active", async () => {
+  const { runtime, hooks, teamMessage, ctx, info } = fixture()
+  await runtime.setup()
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({
+    sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'},
+  })
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const apply = ctx.session.switchModel
+  ctx.session.switchModel = async o => {
+    if (o.model.id === "b") { started.resolve(); await finish.promise }
+    return apply(o)
+  }
+  const change = (model: string) => teamMessage.execute({to: "worker", model}, {sessionID: "lead"})
+  const first = change("p/b")
+  await started.promise
+  const last = change("p/c")
+  finish.resolve()
+  await Promise.all([first, last])
+  expect(info.model).toEqual(model("p/c"))
 })
 
 test.each(["invalid", "shutdown"])(
