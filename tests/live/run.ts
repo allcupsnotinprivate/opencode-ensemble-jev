@@ -12,8 +12,9 @@ const invalid = process.argv.includes("--invalid")
 const failover404 = process.argv.includes("--failover-404")
 const partialModelChange = process.argv.includes("--partial-model-change")
 const releaseFault = process.argv.includes("--release-write-failure")
+const delayedDelivery = process.argv.includes("--delayed-delivery")
 const explicitChange =
-  process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault
+  process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault || delayedDelivery
 const peerDelivery = process.argv.includes("--peer-delivery")
 const failover =
   process.argv.includes("--failover") || failover404 || explicitChange || peerDelivery
@@ -36,7 +37,9 @@ if (explicitChange)
   steps.splice(
     5,
     0,
-    partialModelChange
+    delayedDelivery
+      ? 'return await tools.team_message({to:"second",model:"fixture/balanced",text:"Check detached delivery.",force:true})'
+      : partialModelChange
       ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Approve this plan",approve:true,force:true})'
       : 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Continue after the explicit model change.",force:true})',
    )
@@ -54,7 +57,9 @@ else if (explicitChange)
   steps.splice(
     6,
     0,
-    'return await tools.team_message({to:"second",model:"fixture/balanced",text:"",force:true})',
+    delayedDelivery
+      ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"",force:true})'
+      : 'return await tools.team_message({to:"second",model:"fixture/balanced",text:"",force:true})',
   )
 steps.push('return await tools.team_merge({member:"first"})')
 if (rotation) {
@@ -82,18 +87,28 @@ let failedFast = false
 const firstReported = Promise.withResolvers<void>()
 const explicitChanged = Promise.withResolvers<void>()
 const followupModel = Promise.withResolvers<string>()
+const laterUpdate = Promise.withResolvers<void>()
+let delayedSwitches = 0
 const fallbackStarted = Promise.withResolvers<void>(), peerIssued = Promise.withResolvers<void>()
 let explicitRequested = false
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(req) {
+    if (delayedDelivery && new URL(req.url).pathname === "/gate") {
+      delayedSwitches++
+      await laterUpdate.promise
+      return new Response("resume")
+    }
     const body = (await req.json()) as {
       model: string
       tools?: { function: { name: string; parameters?: unknown } }[]
       messages?: unknown
     }
     const primary = body.tools?.some((t) => t.function.name === "execute")
+    if (delayedDelivery && primary && body.model !== "lead" &&
+        JSON.stringify(body.messages).includes("[Team message from lead]: Check detached delivery."))
+      followupModel.resolve(body.model)
     if (peerDelivery && primary && body.model === "fast-b" && !childSteps.has("fast-b")) {
       fallbackStarted.resolve()
       await Promise.race([peerIssued.promise, Bun.sleep(7000)])
@@ -180,7 +195,12 @@ return "Board complete"`
         explicitChanged.resolve()
       }
     }
-    if (explicitChange && (action?.includes("team_shutdown") || action?.includes('model:"fixture/balanced"')))
+    if (delayedDelivery && action?.includes("team_shutdown")) {
+      assert(toolReplies.some(t => t.includes("Updated second's model to fixture/fast")))
+      laterUpdate.resolve()
+      await Promise.race([followupModel.promise, Bun.sleep(4000)])
+    }
+    if (!delayedDelivery && explicitChange && (action?.includes("team_shutdown") || action?.includes('model:"fixture/balanced"')))
       await Promise.race([explicitChanged.promise, Bun.sleep(4000)])
     if (reassert && action?.includes("team_shutdown"))
       await Promise.race([followupModel.promise, Bun.sleep(4000)])
@@ -260,7 +280,7 @@ try {
     "fixture",
   )
   const plugins = [
-    resolve("node_modules/@hueyexe/opencode-ensemble"),
+    resolve(delayedDelivery ? "tests/live/delayed-ensemble" : "node_modules/@hueyexe/opencode-ensemble"),
     probe
       ? resolve("tests/live/probe")
       : decisions
@@ -322,6 +342,7 @@ try {
     XDG_DATA_HOME: join(root, "data"),
     XDG_CACHE_HOME: join(root, "cache"),
     XDG_STATE_HOME: join(root, "state"),
+    ...(delayedDelivery ? { JEV_FIXTURE_GATE: `${server.url}gate` } : {}),
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "user.name",
@@ -437,7 +458,10 @@ try {
     if (explicitChange) {
       if (releaseFault)
         assert.equal(await Bun.file(join(root, "state/release-fault")).text(), "injected")
-      if (partialModelChange)
+      if (delayedDelivery) {
+        assert.equal(delayedSwitches, 1)
+        assert.equal(await Promise.race([followupModel.promise, Promise.resolve("missing")]), "fast")
+      } else if (partialModelChange)
         assert(
           toolReplies.some((t) => t.includes("not in plan approval mode")),
           "fixture did not exercise a post-model-update rejection",

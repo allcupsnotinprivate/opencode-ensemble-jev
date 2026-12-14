@@ -44,10 +44,11 @@ function fixture() {
   const store = new Map<string, unknown>()
   let memberStatus = "busy"
   const teamMessage: any = {
-    execute: async ({ model }: { model?: string }) => {
+    execute: async ({ model, to, text }: { model?: string; to?: string; text?: string }) => {
       if (model && !model.includes("/")) throw new Error("invalid model")
       if (model && memberStatus === "shutdown")
         throw new Error("member shutdown")
+      if (text) return { content: `Message sent to ${to}.` }
     },
   }
   const ctx = {
@@ -882,6 +883,42 @@ test("overlapping accepted changes leave the last requested model active", async
   finish.resolve()
   await Promise.all([first, last])
   expect(info.model).toEqual(model("p/c"))
+})
+
+test.each([
+  ["fallback", "p/b"], ["user", "p/b"], ["fallback", undefined], ["user", undefined],
+] as const)("detached native delivery cannot roll back a later choice (%s spawn, first model %s)", async (source, firstModel) => {
+  const lead = fixture(), child = fixture()
+  child.ctx.storage = lead.ctx.storage
+  lead.ctx.session.switchModel = child.ctx.session.switchModel
+  let configured = "p/a"
+  const resume = Promise.withResolvers<void>()
+  let dispatched: Promise<void> | undefined
+  lead.teamMessage.execute = async (input: { model?: string; text?: string }) => {
+    if (input.model) configured = input.model
+    if (input.text) {
+      // Ensemble 0.21.5 starts promptAsync without awaiting its switch + prompt.
+      const selected = configured
+      dispatched = resume.promise.then(async () => {
+        await child.ctx.session.switchModel({ model: model(selected) })
+        await child.hooks.get("prompt")!({ sessionID: "child", delivery: "queue",
+          prompt: {text: `[Team message from lead]: ${input.text}`} })
+      })
+      return {content: "Message sent to worker."}
+    }
+  }
+  await lead.runtime.setup()
+  await child.runtime.setup()
+  await lead.runtime.register("lead", "worker", decision(source))
+  await child.hooks.get("prompt")!({ sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'} })
+  await lead.teamMessage.execute({to: "worker", model: firstModel, text: "first"}, {sessionID: "lead"})
+  await lead.teamMessage.execute({to: "worker", model: "p/c"}, {sessionID: "lead"})
+  resume.resolve()
+  await dispatched
+  expect(configured).toBe("p/c")
+  expect(child.info.model).toEqual(model("p/c"))
+  expect([...lead.store.keys()].filter(k => k.startsWith("runtime-delivery-"))).toEqual([])
+  expect(child.runtime.snapshot("child")).toBeUndefined()
 })
 
 test.each(["invalid", "shutdown"])(
