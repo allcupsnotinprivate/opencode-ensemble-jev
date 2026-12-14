@@ -348,14 +348,22 @@ export class ModelRuntime {
     }
     this.sessions.delete(session)
     this.requests.delete(session)
-    try {
-      await this.ctx.storage.set(this.memberReleaseKey(scope, name), release)
-      await this.ctx.storage.set(this.releaseKey(session), release)
-      await this.ctx.storage.remove(this.stateKey(session))
-      await this.ctx.storage.remove(this.memberKey(scope, name))
-    } catch {
-      /* An orphaned record is policy-only and contains no task content. */
-    }
+    await this.publishRelease(scope, name, release)
+    await Promise.allSettled([
+      this.ctx.storage.remove(this.stateKey(session)),
+      this.ctx.storage.remove(this.memberKey(scope, name)),
+    ])
+  }
+
+  private async publishRelease(scope: string, name: string, release: z.infer<typeof releaseState>) {
+    const keys = [this.memberReleaseKey(scope, name)]
+    if (release.session) keys.push(this.releaseKey(release.session))
+    // Both indexes must survive handoff and name reuse. Attempt independently
+    // and repair a transient failure before acknowledging the explicit change.
+    await Promise.all(keys.map(async k => {
+      try { await this.ctx.storage.set(k, release) }
+      catch { await this.ctx.storage.set(k, release) }
+    }))
   }
 
   private async releaseMember(scope: string, name: string, model: string) {
@@ -394,17 +402,9 @@ export class ModelRuntime {
         ? previous?.session
         : undefined
     generation ??= previous?.generation
-    try {
-      if (generation) {
-        const release = {
-          released: Date.now(), generation, model, ...(session ? { session } : {}),
-        }
-        await this.ctx.storage.set(this.memberReleaseKey(scope, name), release)
-        if (session) await this.ctx.storage.set(this.releaseKey(session), release)
-      }
-    } catch {
-      /* An orphaned record is policy-only and contains no task content. */
-    }
+    if (generation) await this.publishRelease(scope, name, {
+      released: Date.now(), generation, model, ...(session ? { session } : {}),
+    })
     await this.cancel(scope, name)
   }
 
@@ -487,14 +487,10 @@ export class ModelRuntime {
             )
             if (session) await this.switchModel(session, parsed.data.model)
           }
-          try {
-            await this.ctx.storage.set(
-              this.changeKey(context.sessionID, parsed.data.to, owner),
-              { model: parsed.data.model, started: Date.now() },
-            )
-          } catch {
-            /* The original executor still validates and performs the update. */
-          }
+          await this.ctx.storage.set(
+            this.changeKey(context.sessionID, parsed.data.to, owner),
+            { model: parsed.data.model, started: Date.now() },
+          )
           try {
             if (!parsed.data.text) {
               const result = await execute(input, context)

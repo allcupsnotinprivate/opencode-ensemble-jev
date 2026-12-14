@@ -371,6 +371,25 @@ test("a delayed older persist cannot erase a newer release", async () => {
   expect(runtime.snapshot("child")).toBeUndefined()
 })
 
+test("a transient release write does not reactivate failover after restart", async () => {
+  const { runtime, hooks, teamMessage, ctx, r, store } = fixture()
+  await runtime.setup()
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({
+    sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'},
+  })
+  const set = ctx.storage.set
+  let failures = 0
+  ctx.storage.set = async (k, v) => {
+    if (k.startsWith("runtime-member-release-") && failures++ === 0) throw Error("offline")
+    return set(k, v)
+  }
+  await teamMessage.execute({to: "worker", model: "p/a"}, {sessionID: "lead"})
+  expect([...store.keys()].filter(k => k.includes("release-"))).toHaveLength(2)
+  const fresh = new ModelRuntime(ctx as any, r as any)
+  expect(await (fresh as any).sessionState("child")).toBeUndefined()
+})
+
 test("a fresh instance restores the newest revision regardless of write order", async () => {
   const { runtime, hooks, ctx, r } = fixture()
   await runtime.setup()
