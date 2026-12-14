@@ -36,7 +36,7 @@ One tier is enough to get started: at spawn, if the requested tier is empty, the
 ### Troubleshooting
 
 - **`invalid-config`:** Check JSON syntax, field names, and values in both the global and project files, then run `/reload`. **`available: []`** means something different: none of the enabled tool-capable models matched your lists. Compare each full `provider/model` ID with `/models`.
-- **The model changed during a task:** With telemetry enabled, look for `decision_type: "model-fallback"` in `.opencode/ensemble-jev-audit/decisions.jsonl`. Compare `previous_model`, `selected_model`, and `outcome`. The lead's `jev_decisions` shows records for the lead's session; a child's runtime error is recorded under the child's `session_id`. Don't repeat `team_spawn` to retry generation: the first call may already have created a teammate and a worktree.
+- **The model changed during a task:** With telemetry enabled, look for `decision_type: "model-fallback"` in `decisions.jsonl` under the `auditDirectory` reported by `jev_status`. Compare `previous_model`, `selected_model`, and `outcome`. The lead's `jev_decisions` shows records for the lead's session; a child's runtime error is recorded under the child's `session_id`. Don't repeat `team_spawn` to retry generation: the first call may already have created a teammate and a worktree.
 
 <a id="update"></a>
 ## 3. Update or roll back

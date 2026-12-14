@@ -1,7 +1,13 @@
-import { appendFile, mkdir } from "node:fs/promises"
-import { join } from "node:path"
+import { lstat, mkdir, open } from "node:fs/promises"
+import { constants } from "node:fs"
+import { isAbsolute, join } from "node:path"
+import { homedir } from "node:os"
 import { createHash } from "node:crypto"
 import type { Config } from "./config"
+export function auditDirectory(project: string, root = process.env.XDG_STATE_HOME) {
+  const home = root && isAbsolute(root) ? root : join(homedir(), ".local/state")
+  return join(home, "opencode/ensemble-jev/audit", createHash("sha256").update(project).digest("hex"))
+}
 export interface Entry {
   session_id: string
   call_id?: string
@@ -59,11 +65,16 @@ export class Audit {
       )
     try {
       await mkdir(this.dir, { recursive: true, mode: 0o700 })
-      await appendFile(
-        join(this.dir, "decisions.jsonl"),
-        JSON.stringify(row) + "\n",
-        { mode: 0o600 },
-      )
+      if (!(await lstat(this.dir)).isDirectory()) throw new Error("Invalid audit directory")
+      const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK } = constants
+      if (!O_NOFOLLOW) throw new Error("Safe audit open unavailable")
+      const file = await open(join(this.dir, "decisions.jsonl"),
+        O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+      try {
+        const stat = await file.stat()
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error("Invalid audit file")
+        await file.appendFile(JSON.stringify(row) + "\n")
+      } finally { await file.close() }
     } catch {
       this.writeErrors++
     }
