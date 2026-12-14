@@ -23,7 +23,8 @@ type State = z.infer<typeof runtimeState>
 type Binding = Pick<State, "session" | "scope" | "name" | "generation">
 const identity = z.object(runtimeState.pick({ session: true, scope: true, name: true, generation: true }).shape)
 const deliveryFence = identity.extend({ model: z.string() })
-const receipt = deliveryFence.extend({ afterSwitch: z.string().nullable().optional() })
+const receiptTTL = 5 * 60_000
+const receipt = deliveryFence.extend({ afterSwitch: z.string().nullable().optional(), expires: z.number() })
 const deliveryText = (sender: string, input: Record<string, unknown>) => {
   const prefix = input.approve ? "[Plan Approved] " : input.reject ? `[Plan Rejected: ${input.reject}] ` : ""
   return `[Team message from ${sender}]: ${prefix}${input.text}`
@@ -104,6 +105,7 @@ export class ModelRuntime {
   private pending = new Map<string, Pending>()
   private sessions = new Map<string, State>()
   private requests = new Map<string, { model: string; responded: boolean }>()
+  private nextReceiptSweep = 0
 
   constructor(
     private ctx: Plugin.Context,
@@ -508,12 +510,30 @@ export class ModelRuntime {
     return history.findLast(message => message.type === "model-switched")
   }
 
+  private async pruneReceipts() {
+    const now = Date.now()
+    if (now < this.nextReceiptSweep) return
+    this.nextReceiptSweep = now + receiptTTL
+    // Also retire v1 records created before receipts had an expiry. Only
+    // this plugin's native-delivery namespace is scanned.
+    let after: string | undefined
+    do {
+      const page = await this.ctx.storage.scan({ prefix: "runtime-delivery-v1-", after, limit: 100 })
+      await Promise.all(page.entries.map(async entry => {
+        const parsed = receipt.safeParse(entry.value)
+        if (!parsed.success || parsed.data.expires <= now) await this.ctx.storage.remove(entry.key)
+      }))
+      after = page.next
+    } while (after)
+  }
+
   private async forwardDelivery<T>(binding: z.infer<typeof deliveryFence>, text: string, dispatch: () => Promise<T>) {
     const fence = this.fencePrefix(binding.session, text, binding.model) + crypto.randomUUID()
     // A native no-op leaves no transition. Bookmark the last selection so an
     // older picker event cannot be mistaken for this delivery's switch.
+    await this.pruneReceipts().catch(() => {})
     const afterSwitch = await this.lastSelection(binding.session).then(m => m?.id ?? null, () => undefined)
-    try { await this.ctx.storage.set(fence, { ...binding, ...(afterSwitch !== undefined ? { afterSwitch } : {}) }) }
+    try { await this.ctx.storage.set(fence, { ...binding, expires: Date.now() + receiptTTL, ...(afterSwitch !== undefined ? { afterSwitch } : {}) }) }
     catch { return dispatch() } // Optional correlation must not suppress the native send.
     try {
       const result = await dispatch()
@@ -530,12 +550,24 @@ export class ModelRuntime {
   // Ensemble's executor acknowledges a send before its native switchModel
   // finishes. Its next operation is the queued prompt. Reconcile *there*,
   // across instances, rather than treating the executor's return as a fence.
+  private async pendingReceipt(prefix: string) {
+    let after: string | undefined
+    do {
+      const page = await this.ctx.storage.scan({ prefix, after, limit: 16 })
+      for (const entry of page.entries) {
+        const binding = receipt.safeParse(entry.value).data
+        if (binding && binding.expires > Date.now()) return {key: entry.key, binding}
+        await this.ctx.storage.remove(entry.key).catch(() => {})
+      }
+      after = page.next
+    } while (after)
+  }
+
   private async reconcileDelivery(session: string, text: string, model: string) {
-    const page = await this.ctx.storage.scan({ prefix: this.fencePrefix(session, text, model), limit: 1 }).catch(() => undefined)
-    const entry = page?.entries[0]
+    const entry = await this.pendingReceipt(this.fencePrefix(session, text, model)).catch(() => undefined)
     if (!entry) return
-    const binding = receipt.safeParse(entry.value).data
-    if (!binding || binding.session !== session || !sameModel(binding.model, model)) return
+    const { binding } = entry
+    if (binding.session !== session || !sameModel(binding.model, model)) return
     const last = binding.afterSwitch === undefined ? undefined : await this.lastSelection(session).catch(() => undefined)
     const release = await this.releaseFor(binding)
     if (release === null) return
@@ -568,6 +600,7 @@ export class ModelRuntime {
   }
 
   async setup() {
+    await this.pruneReceipts().catch(() => {})
     await this.ctx.tool.transform((editor) =>
       editor.update("team_message", (def) => {
         const execute = def.execute

@@ -968,6 +968,29 @@ test.each(["before native switch", "after native switch", "native no-op"])("queu
   expect(x.runtime.snapshot("child")).toBeUndefined()
 })
 
+test("lost deliveries expire and are pruned on restart without storing the message", async () => {
+  const x = fixture(), restarted = fixture()
+  await x.runtime.setup()
+  await x.runtime.register("lead", "worker", decision())
+  await x.hooks.get("prompt")!({sessionID:"child", prompt:{text:'You are "worker"\nYour task:\nDocs'}})
+  await x.hooks.get("retry")!({sessionID:"child", model:model("p/a"), error:{status:503,message:"down"}, decision:{retry:false}})
+  const text = "private task description"
+  await x.teamMessage.execute({to:"worker", text}, {sessionID:"lead"})
+  const [k, v] = [...x.store.entries()].find(([k]) => k.startsWith("runtime-delivery-"))!
+  expect(JSON.stringify([k,v])).not.toContain(text)
+  expect((v as {expires:number}).expires).toBeGreaterThan(Date.now())
+  const expired = {...v as object, expires: Date.now() - 1}
+  x.store.set(k, expired)
+  x.info.model = model("p/a")
+  await x.hooks.get("prompt")!({sessionID:"child", delivery:"queue", prompt:{text:`[Team message from lead]: ${text}`}})
+  expect(x.info.model.id).toBe("a")
+  // An orphan with no further matching prompt must also be collected.
+  x.store.set(k, expired)
+  restarted.ctx.storage = x.ctx.storage
+  await restarted.runtime.setup()
+  expect(x.store.has(k)).toBe(false)
+})
+
 test.each(["lookup", "write", "cleanup", "scan"])("receipt %s failure preserves native message semantics", async fault => {
   const x = fixture()
   let sends = 0
