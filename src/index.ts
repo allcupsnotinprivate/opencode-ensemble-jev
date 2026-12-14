@@ -1,10 +1,9 @@
 import { Plugin } from "@opencode/plugin"
-import { join } from "node:path"
 import { z } from "zod"
 import { loadConfig } from "./config"
 import { Jev } from "./jev/client"
 import { Router } from "./routing/strategic"
-import { Audit } from "./telemetry"
+import { Audit, auditDirectory } from "./telemetry"
 import { ensemble } from "./ensemble"
 import { roleList } from "./routing/policy"
 import { lifecycle } from "./lifecycle"
@@ -55,7 +54,7 @@ export const createPlugin = (
             return [base, ...m.variants.map((v) => `${base}#${v.id}`)]
           })
       const audit = new Audit(
-        join(dir, ".opencode/ensemble-jev-audit"),
+        auditDirectory(dir),
         c.telemetry,
       )
       const r = new Router(c, makeClient(c.jev), audit, available)
@@ -116,6 +115,7 @@ export const createPlugin = (
               fallbacks: audit.fallbacks,
               errors: r.errors,
               auditErrors: audit.writeErrors,
+              auditDirectory: c.telemetry.enabled ? auditDirectory(dir) : undefined,
               calls: r.calls,
               cost: r.cost,
               available: (await available()).filter((m) =>

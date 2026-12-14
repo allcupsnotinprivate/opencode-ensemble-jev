@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import assert from "node:assert/strict"
+import { auditDirectory } from "../../src/telemetry"
 
 const probe = process.argv.includes("--probe")
 const decisions = process.argv.includes("--decisions")
@@ -383,7 +384,7 @@ try {
     )
     const audit = (
       await Bun.file(
-        join(repo, ".opencode/ensemble-jev-audit/decisions.jsonl"),
+        join(auditDirectory(repo, join(root, "state")), "decisions.jsonl"),
       ).text()
     )
       .trim()

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { config, loadConfig } from "../src/config"
@@ -433,6 +433,19 @@ test("JSONL is structured, bounded to policy metadata and disableable", async ()
   } finally {
     await rm(dir, { recursive: true })
   }
+})
+
+test("audit rejects a redirected log without modifying its destination", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-private-log-"))
+  try {
+    const target = join(dir, "existing.txt")
+    await writeFile(target, "unchanged")
+    await symlink(target, join(dir, "decisions.jsonl"))
+    const audit = new Audit(dir, c.telemetry)
+    await new Router(c, new Jev(c.jev, ""), audit, async () => ids).route("s", task)
+    expect(audit.writeErrors).toBe(1)
+    expect(await Bun.file(target).text()).toBe("unchanged")
+  } finally { await rm(dir, { recursive: true }) }
 })
 test("config overlays replace arrays while retaining sibling keys", async () => {
   const dir = await mkdtemp(join(tmpdir(), "jev-config-"))
