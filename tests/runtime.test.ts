@@ -105,8 +105,8 @@ function fixture() {
   }
 }
 
-test("runtime failover tries each router-selected model once and survives Ensemble reassertion", async () => {
-  const { runtime, hooks, info, switches, rows } = fixture()
+test("runtime failover tries each router-selected model once and respects a host model change", async () => {
+  const { runtime, hooks, info, switches, rows, teamMessage } = fixture()
   await runtime.register("lead", "worker", decision())
   await runtime.setup()
   const prompt = (text = "continue") =>
@@ -134,7 +134,6 @@ test("runtime failover tries each router-selected model once and survives Ensemb
     previous_model: "p/a",
     outcome: "runtime-model-unavailable",
   })
-  info.model = model("p/a")
   await prompt()
   expect(info.model).toEqual(model("p/b"))
   const exhausted: any = {
@@ -147,11 +146,17 @@ test("runtime failover tries each router-selected model once and survives Ensemb
   expect(exhausted.decision).toEqual({ retry: false })
   expect(info.model).toEqual(model("p/b"))
   expect(rows.at(-1)).toMatchObject({ outcome: "model-fallback-exhausted" })
-  expect(switches).toEqual(["p/b", "p/b"])
-  info.model = model("p/c")
-  await prompt()
+  expect(switches).toEqual(["p/b"])
+  await teamMessage.execute({ to: "worker", text: "continue" }, { sessionID: "lead" })
+  const delivery = { sessionID: "child", delivery: "queue", prompt: { text: "[Team message from lead]: continue" } }
+  info.model = model("p/a")
+  await hooks.get("prompt")!(delivery)
+  expect(info.model).toEqual(model("p/b"))
+  info.model = model("p/a")
+  await hooks.get("prompt")!(delivery) // same text, but no new Ensemble call
   expect(runtime.snapshot("child")).toBeUndefined()
   expect(switches).toEqual(["p/b", "p/b"])
+  expect(info.model).toEqual(model("p/a"))
 })
 
 test("prompt replaces a catalog-disabled model before model resolution", async () => {
@@ -663,7 +668,9 @@ test.each(["prompt-reassert", "retry-reassert"])(
       decision: { retry: false },
     })
     expect(info.model).toEqual(model("p/b"))
-    info.model = model("p/a")
+    // Reassert only a missing host selection, or a stale failed request for
+    // which the host still has the managed model selected.
+    if (kind === "prompt-reassert") info.model = undefined
     const started = Promise.withResolvers<void>()
     const resume = Promise.withResolvers<void>()
     let pause = true

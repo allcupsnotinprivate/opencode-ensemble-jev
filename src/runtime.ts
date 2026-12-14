@@ -422,6 +422,46 @@ export class ModelRuntime {
     return state
   }
 
+  // Ensemble queues delivery after reapplying the member's spawn model. The
+  // prompt API exposes no caller ID. Correlate that queue entry to the native
+  // tool call; a model ID or a prompt prefix on its own is not provenance.
+  private deliveryKey(session: string, text: string) {
+    const digest = hash(text)
+    // Bounded slots per session, including calls Ensemble declines to deliver.
+    return { key: `${this.stateKey(session)}-delivery-${digest.slice(0, 2)}`, digest }
+  }
+
+  private async rememberDelivery(sender: string, input: Record<string, unknown>) {
+    if (typeof input.to !== "string" || input.to === "lead" || typeof input.text !== "string") return
+    try {
+      let scope = sender, from = "lead"
+      const member = (scope: string) => this.ctx.storage.get(this.memberKey(scope, input.to as string))
+      let target = runtimeState.safeParse(await member(scope)).data
+      if (!target) {
+        const peer = await this.sessionState(sender)
+        if (!peer) return
+        scope = peer.scope
+        from = peer.name
+        target = runtimeState.safeParse(await member(scope)).data
+      }
+      if (!target) return
+      const prefix = input.approve ? "[Plan Approved] " : input.reject ? "[Plan Rejected] " : ""
+      const { key, digest } = this.deliveryKey(target.session, `[Team message from ${from}]: ${prefix}${input.text}`)
+      await this.ctx.storage.set(key, { generation: target.generation, digest, until: Date.now() + 60_000 })
+    } catch { /* No correlation: respect the host's selection. */ }
+  }
+
+  private async consumeDelivery(state: State, text: string) {
+    const { key, digest } = this.deliveryKey(state.session, text)
+    try {
+      const receipt = z.object({ generation: z.string(), digest: z.string(), until: z.number() })
+        .safeParse(await this.ctx.storage.get(key)).data
+      if (!receipt || receipt.generation !== state.generation || receipt.digest !== digest) return false
+      await this.ctx.storage.remove(key)
+      return receipt.until >= Date.now()
+    } catch { return false }
+  }
+
   async setup() {
     await this.ctx.tool.transform((editor) =>
       editor.update("team_message", (def) => {
@@ -434,7 +474,10 @@ export class ModelRuntime {
               text: z.string().optional(),
             })
             .safeParse(input)
-          if (!parsed.success) return execute(input, context)
+          if (!parsed.success) {
+            if (input.model === undefined) await this.rememberDelivery(context.sessionID, input)
+            return execute(input, context)
+          }
           const owner = crypto.randomUUID()
           const settle = async () => {
             const session = await this.releaseMember(
@@ -499,12 +542,14 @@ export class ModelRuntime {
       }
       if (!state) return
       const current = ref.safeParse(info.model)
+      const delivery = e.delivery === "queue" && await this.consumeDelivery(state, e.prompt.text)
       if (
         current.success &&
         !sameModel(format(current.data), state.model) &&
-        !sameModel(format(current.data), state.attempted[0])
+        !(delivery && sameModel(format(current.data), state.attempted[0]))
       ) {
-        // A model change outside the wrapped Ensemble path is also explicit.
+        // The host does not identify who switched it. Respect its selection
+        // even when it happens to be the original pre-failover model.
         await this.clear(state)
         return
       }
@@ -588,7 +633,9 @@ export class ModelRuntime {
         request && sameModel(request.model, current) && !request.responded
       if (e.error.status === undefined && !beforeResponse) return
       if (!sameModel(current, state.model)) {
-        if (!sameModel(current, state.attempted[0])) {
+        const selected = ref.safeParse((await this.ctx.session.get({ sessionID: e.sessionID })).model)
+        if (!selected.success || !sameModel(format(selected.data), state.model) ||
+            !sameModel(current, state.attempted[0])) {
           await this.clear(state)
           return
         }
