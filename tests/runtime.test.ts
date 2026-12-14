@@ -391,6 +391,27 @@ test("a transient release write does not reactivate failover after restart", asy
   expect(await (fresh as any).sessionState("child")).toBeUndefined()
 })
 
+test.each(["missing", "unreadable"])("a second explicit choice reaches the session with a %s member release", async fault => {
+  const first = fixture(), fresh = fixture()
+  await first.runtime.setup()
+  await first.runtime.register("lead", "worker", decision())
+  await first.hooks.get("prompt")!({ sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'} })
+  await first.teamMessage.execute({to: "worker", model: "p/b"}, {sessionID: "lead"})
+  const memberRelease = [...first.store.keys()].find(k => k.startsWith("runtime-member-release-"))!
+  expect(memberRelease).toBeDefined()
+  fresh.ctx.storage = first.ctx.storage
+  const get = fresh.ctx.storage.get
+  if (fault === "missing") first.store.delete(memberRelease)
+  else fresh.ctx.storage.get = async k => {
+    if (k === memberRelease) throw Error("offline")
+    return get(k)
+  }
+  fresh.ctx.session.switchModel = first.ctx.session.switchModel
+  await fresh.runtime.setup()
+  await fresh.teamMessage.execute({to: "worker", model: "p/c"}, {sessionID: "lead"})
+  expect(first.info.model).toEqual(model("p/c"))
+})
+
 test("a fresh instance restores the newest revision regardless of write order", async () => {
   const { runtime, hooks, ctx, r } = fixture()
   await runtime.setup()

@@ -393,7 +393,9 @@ export class ModelRuntime {
     await this.publishRelease(scope, name, release)
     await Promise.allSettled([
       this.ctx.storage.remove(this.stateKey(session)),
-      this.ctx.storage.remove(this.memberKey(scope, name)),
+      // Releasing failover does not retire the teammate. Keep the address
+      // so subsequent commands do not depend on either release index.
+      this.ctx.storage.set(this.memberKey(scope, name), identity.parse(state)),
     ])
   }
 
@@ -418,12 +420,10 @@ export class ModelRuntime {
       // published the member binding.
       const pending = await this.ctx.storage.get(this.storageKey(scope, name))
       generation = pendingState.safeParse(pending).data?.generation ?? generation
-      const [member, release] = await Promise.all([
-        this.ctx.storage.get(this.memberKey(scope, name)),
-        this.ctx.storage.get(this.memberReleaseKey(scope, name)),
-      ])
+      const member = await this.ctx.storage.get(this.memberKey(scope, name))
       assigned = runtimeState.safeParse(member).data
       if (!assigned) unmanaged = identity.safeParse(member).data
+      const release = await this.ctx.storage.get(this.memberReleaseKey(scope, name))
       previous = releaseState.safeParse(release).data
     } catch {
       /* The bounded in-memory index below remains available. */
