@@ -215,7 +215,7 @@ export class ModelRuntime {
       await this.applyRelease(state, priorRelease)
       return false
     }
-    state.revision = Date.now()
+    state.revision = Math.max(Date.now(), state.revision + 1)
     await this.switchModel(state.session, model)
     const release = await this.releaseFor(state)
     if (release) {
@@ -243,17 +243,18 @@ export class ModelRuntime {
 
   private async persist(session: string, state: State) {
     try {
-      // Releases are retained: a delayed older persist must not erase one.
-      await Promise.all([
-        this.ctx.storage.set(this.stateKey(session), {
-          ...state,
-          attempted: [...state.attempted],
-        }),
-        this.ctx.storage.set(this.memberKey(state.scope, state.name), {
-          ...state,
-          attempted: [...state.attempted],
-        }),
-      ])
+      const snapshot = { ...state, attempted: [...state.attempted] }
+      if (state.attempted.length === 1) {
+        await Promise.all([
+          this.ctx.storage.set(this.stateKey(session), snapshot),
+          this.ctx.storage.set(this.memberKey(state.scope, state.name), snapshot),
+        ])
+      } else {
+        // Storage has no compare-and-swap. Never overwrite another revision,
+        // even when different worktree instances complete writes out of order.
+        await this.ctx.storage.set(
+          `${this.stateKey(session)}-rev-${state.revision}-${hash(state.model)}`, snapshot)
+      }
       return true
     } catch {
       // The in-memory binding remains authoritative for this plugin instance.
@@ -267,11 +268,27 @@ export class ModelRuntime {
         await this.ctx.storage.get(this.stateKey(session)),
       )
       if (parsed.success) {
+        let latest = parsed.data
+        const consider = (candidate?: State) => {
+          if (candidate?.generation === latest.generation &&
+              (candidate.revision > latest.revision ||
+                (candidate.revision === latest.revision &&
+                 candidate.attempted.length > latest.attempted.length))) latest = candidate
+        }
+        let after: string | undefined
+        do {
+          const page = await this.ctx.storage.scan({
+            prefix: `${this.stateKey(session)}-rev-`, after, limit: 100,
+          })
+          for (const entry of page.entries) consider(runtimeState.safeParse(entry.value).data)
+          after = page.next
+        } while (after)
+        consider(this.sessions.get(session))
         const state: State = {
-          ...parsed.data,
-          attempted: parsed.data.attempted.includes(parsed.data.model)
-            ? [...parsed.data.attempted]
-            : [...parsed.data.attempted, parsed.data.model],
+          ...latest,
+          attempted: latest.attempted.includes(latest.model)
+            ? [...latest.attempted]
+            : [...latest.attempted, latest.model],
         }
         this.sessions.set(session, state)
         return state
