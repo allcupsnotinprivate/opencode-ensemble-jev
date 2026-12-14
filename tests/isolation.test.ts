@@ -11,6 +11,8 @@ test("dispatch requires a registered checkout even when the child already moved"
   try {
     const repo = join(root, "main"), target = join(root, "worker")
     await mkdir(repo)
+    const nested = join(repo, "src")
+    await mkdir(nested)
     await mkdir(target)
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo })
     git("init", "-q")
@@ -27,7 +29,7 @@ test("dispatch requires a registered checkout even when the child already moved"
       session: {
       hook: (key: string, fn: Function) => hooks.set(key, fn),
       get: async ({sessionID}: {sessionID: string}) => sessionID === "worker"
-        ? child : { location: {directory: repo} },
+        ? child : { location: {directory: nested} },
     } }
     await ensemble(ctx as any, { c: config({}) } as any)
     const tools = async () => {
@@ -39,5 +41,8 @@ test("dispatch requires a registered checkout even when the child already moved"
     expect(members.get("ensemble-child-v1-worker")).toBe(true)
     git("worktree", "add", "--quiet", "--detach", target)
     expect(await tools()).toEqual(["edit"])
+    child.location.directory = repo
+    child.permissions[0].resource = `${repo}/**`
+    expect(await tools()).toEqual([])
   } finally { await rm(root, { recursive: true, force: true }) }
 })
