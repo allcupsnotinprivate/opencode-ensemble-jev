@@ -942,6 +942,26 @@ test.each([
   expect(child.runtime.snapshot("child")).toBeUndefined()
 })
 
+test.each(["lookup", "write", "cleanup", "scan"])("receipt %s failure preserves native message semantics", async fault => {
+  const x = fixture()
+  let sends = 0
+  const content = fault === "cleanup" ? "Message stored for worker" : "Message sent to worker."
+  x.teamMessage.execute = async () => { sends++; return {content} }
+  await x.runtime.setup()
+  await x.runtime.register("lead", "worker", decision())
+  await x.hooks.get("prompt")!({sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'}})
+  const offline = async () => { throw Error("offline") }
+  if (fault === "write") x.ctx.storage.set = offline
+  if (fault === "lookup") x.ctx.storage.get = offline
+  if (fault === "cleanup") x.ctx.storage.remove = offline
+  expect(await x.teamMessage.execute({to: "worker", text: "hello"}, {sessionID: "lead"})).toEqual({content})
+  if (fault === "scan") {
+    x.ctx.storage.scan = offline
+    await x.hooks.get("prompt")!({sessionID: "child", delivery: "queue", prompt: {text: "[Team message from lead]: hello"}})
+  }
+  expect(sends).toBe(1)
+})
+
 test.each(["invalid", "shutdown"])(
   "a rejected model change (%s) preserves runtime management",
   async (kind) => {

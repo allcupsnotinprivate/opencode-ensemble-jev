@@ -504,15 +504,16 @@ export class ModelRuntime {
 
   private async forwardDelivery<T>(binding: z.infer<typeof deliveryFence>, text: string, dispatch: () => Promise<T>) {
     const fence = this.fencePrefix(binding.session, text, binding.model) + crypto.randomUUID()
-    await this.ctx.storage.set(fence, binding)
+    try { await this.ctx.storage.set(fence, binding) }
+    catch { return dispatch() } // Optional correlation must not suppress the native send.
     try {
       const result = await dispatch()
       // Ensemble 0.21.5 queues no native switch for stored/declined messages.
       if (z.object({ content: z.string() }).safeParse(result).data?.content !== `Message sent to ${binding.name}.`)
-        await this.ctx.storage.remove(fence)
+        await this.ctx.storage.remove(fence).catch(() => {})
       return result
     } catch (error) {
-      await this.ctx.storage.remove(fence)
+      await this.ctx.storage.remove(fence).catch(() => {})
       throw error
     }
   }
@@ -521,15 +522,15 @@ export class ModelRuntime {
   // finishes. Its next operation is the queued prompt. Reconcile *there*,
   // across instances, rather than treating the executor's return as a fence.
   private async reconcileDelivery(session: string, text: string, model: string) {
-    const page = await this.ctx.storage.scan({ prefix: this.fencePrefix(session, text, model), limit: 1 })
-    const entry = page.entries[0]
+    const page = await this.ctx.storage.scan({ prefix: this.fencePrefix(session, text, model), limit: 1 }).catch(() => undefined)
+    const entry = page?.entries[0]
     if (!entry) return
-    const binding = deliveryFence.parse(entry.value)
-    if (binding.session !== session || !sameModel(binding.model, model)) return
+    const binding = deliveryFence.safeParse(entry.value).data
+    if (!binding || binding.session !== session || !sameModel(binding.model, model)) return
     const release = await this.releaseFor(binding)
-    if (release === null) throw new Error("Cannot verify the queued Ensemble model change")
+    if (release === null) return
     if (release?.model && !sameModel(release.model, model)) await this.applyRelease(binding, release)
-    await this.ctx.storage.remove(entry.key)
+    await this.ctx.storage.remove(entry.key).catch(() => {})
     return binding.generation
   }
 
@@ -548,7 +549,7 @@ export class ModelRuntime {
             .safeParse(input)
           if (!parsed.success) {
             if (input.model === undefined && typeof input.text === "string" && typeof input.to === "string" && input.to !== "lead") {
-              const dest = await this.messageTarget(context.sessionID, input.to)
+              const dest = await this.messageTarget(context.sessionID, input.to).catch(() => undefined)
               if (dest) return this.forwardDelivery(dest.target, deliveryText(dest.from, input), () => execute(input, context))
             }
             return execute(input, context)
