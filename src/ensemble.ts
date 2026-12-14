@@ -41,7 +41,7 @@ async function isWriter(ctx: Plugin.Context, sid: string, child: Session) {
       .at(-1)?.effect === "deny"
   if (denied("edit") && denied("shell")) return false
   try { return await isTeammate(ctx, sid, child) }
-  catch { return true } // Cannot rule out a managed writer during a storage/RPC outage.
+  catch { return "unknown" as const }
 }
 
 export const role = (s: unknown) => roleList.find((r) => r === s) ?? "build"
@@ -188,7 +188,9 @@ export async function ensemble(
   if (r.c.parallelism.requireWorktreeForWriters)
     await ctx.session.hook("prompt", async (e) => {
       const child = await ctx.session.get({ sessionID: e.sessionID })
-      if (!child.parentID || !(await isWriter(ctx, e.sessionID, child))) return
+      // Only a confirmed member may receive a persistent permission update.
+      // The context hook checks again before the host exposes any tools.
+      if (!child.parentID || await isWriter(ctx, e.sessionID, child) !== true) return
       const parent = await ctx.session.get({ sessionID: child.parentID })
       const checkout = await verifiedCheckout(child, parent)
       if (checkout && checkout.current === checkout.target) return
@@ -206,9 +208,11 @@ export async function ensemble(
   if (r.c.parallelism.requireWorktreeForWriters)
     await ctx.session.hook("context", async (e) => {
       const child = await ctx.session.get({ sessionID: e.sessionID })
-      if (!(await isWriter(ctx, e.sessionID, child))) return
-      const parent = await ctx.session.get({ sessionID: child.parentID! })
-      const checkout = await verifiedCheckout(child, parent)
+      const writer = await isWriter(ctx, e.sessionID, child)
+      if (!writer) return
+      const checkout = writer === true
+        ? await verifiedCheckout(child, await ctx.session.get({ sessionID: child.parentID! }))
+        : undefined
       if (
         !checkout || checkout.current !== checkout.target ||
         checkout.target !== await realpath(ctx.location.directory).catch(() => undefined)
