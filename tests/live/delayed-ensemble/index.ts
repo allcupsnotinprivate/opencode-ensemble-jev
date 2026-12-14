@@ -12,8 +12,13 @@ export default Plugin.define({
       session: {
         ...ctx.session,
         async switchModel(input: Parameters<typeof ctx.session.switchModel>[0]) {
-          if (input.model.id === "balanced")
+          if (input.model.id === "balanced") {
             await fetch(process.env.JEV_FIXTURE_GATE!, {signal: AbortSignal.timeout(15000)})
+            // Same host operation as the model picker, after the lead's last
+            // team_message but immediately before the older native switch.
+            if (process.env.JEV_FIXTURE_MANUAL)
+              await ctx.session.switchModel({...input, model: {...input.model, id: process.env.JEV_FIXTURE_MANUAL}})
+          }
           return ctx.session.switchModel(input)
         },
       },
