@@ -12,7 +12,8 @@ const invalid = process.argv.includes("--invalid")
 const failover404 = process.argv.includes("--failover-404")
 const partialModelChange = process.argv.includes("--partial-model-change")
 const releaseFault = process.argv.includes("--release-write-failure")
-const delayedDelivery = process.argv.includes("--delayed-delivery")
+const manualDelivery = process.argv.includes("--manual-delivery")
+const delayedDelivery = manualDelivery || process.argv.includes("--delayed-delivery")
 const explicitChange =
   process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault || delayedDelivery
 const peerDelivery = process.argv.includes("--peer-delivery")
@@ -343,6 +344,7 @@ try {
     XDG_CACHE_HOME: join(root, "cache"),
     XDG_STATE_HOME: join(root, "state"),
     ...(delayedDelivery ? { JEV_FIXTURE_GATE: `${server.url}gate` } : {}),
+    ...(manualDelivery ? { JEV_FIXTURE_MANUAL: "probed" } : {}),
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "user.name",
@@ -460,7 +462,7 @@ try {
         assert.equal(await Bun.file(join(root, "state/release-fault")).text(), "injected")
       if (delayedDelivery) {
         assert.equal(delayedSwitches, 1)
-        assert.equal(await Promise.race([followupModel.promise, Promise.resolve("missing")]), "fast")
+        assert.equal(await Promise.race([followupModel.promise, Promise.resolve("missing")]), manualDelivery ? "probed" : "fast")
       } else if (partialModelChange)
         assert(
           toolReplies.some((t) => t.includes("not in plan approval mode")),
@@ -470,7 +472,7 @@ try {
         assert(toolReplies.some((t) => t.includes("Updated second's model to fixture/balanced")))
         assert(!models.includes("balanced"), "empty model-only message woke the child")
       }
-      assert(models.lastIndexOf("fast") > models.indexOf("fast-b"))
+      assert(models.lastIndexOf(manualDelivery ? "probed" : "fast") > models.indexOf("fast-b"))
       assert.equal(
         audit.filter((row) => row.decision_type === "model-fallback").length,
         1,

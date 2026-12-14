@@ -23,6 +23,7 @@ type State = z.infer<typeof runtimeState>
 type Binding = Pick<State, "session" | "scope" | "name" | "generation">
 const identity = z.object(runtimeState.pick({ session: true, scope: true, name: true, generation: true }).shape)
 const deliveryFence = identity.extend({ model: z.string() })
+const receipt = deliveryFence.extend({ afterSwitch: z.string().nullable().optional() })
 const deliveryText = (sender: string, input: Record<string, unknown>) => {
   const prefix = input.approve ? "[Plan Approved] " : input.reject ? `[Plan Rejected: ${input.reject}] ` : ""
   return `[Team message from ${sender}]: ${prefix}${input.text}`
@@ -395,7 +396,7 @@ export class ModelRuntime {
       this.ctx.storage.remove(this.stateKey(session)),
       // Releasing failover does not retire the teammate. Keep the address
       // so subsequent commands do not depend on either release index.
-      this.ctx.storage.set(this.memberKey(scope, name), identity.parse(state)),
+      this.ctx.storage.set(this.memberKey(scope, name), { ...identity.parse(state), model: model ?? state.attempted[0] }),
     ])
   }
 
@@ -502,9 +503,17 @@ export class ModelRuntime {
     return `runtime-delivery-v1-${hash(key(session, JSON.stringify([text, canonical(model)])))}-`
   }
 
+  private async lastSelection(sessionID: string) {
+    const history = await this.ctx.session.context({ sessionID })
+    return history.findLast(message => message.type === "model-switched")
+  }
+
   private async forwardDelivery<T>(binding: z.infer<typeof deliveryFence>, text: string, dispatch: () => Promise<T>) {
     const fence = this.fencePrefix(binding.session, text, binding.model) + crypto.randomUUID()
-    try { await this.ctx.storage.set(fence, binding) }
+    // A native no-op leaves no transition. Bookmark the last selection so an
+    // older picker event cannot be mistaken for this delivery's switch.
+    const afterSwitch = await this.lastSelection(binding.session).then(m => m?.id ?? null, () => undefined)
+    try { await this.ctx.storage.set(fence, { ...binding, ...(afterSwitch !== undefined ? { afterSwitch } : {}) }) }
     catch { return dispatch() } // Optional correlation must not suppress the native send.
     try {
       const result = await dispatch()
@@ -525,12 +534,36 @@ export class ModelRuntime {
     const page = await this.ctx.storage.scan({ prefix: this.fencePrefix(session, text, model), limit: 1 }).catch(() => undefined)
     const entry = page?.entries[0]
     if (!entry) return
-    const binding = deliveryFence.safeParse(entry.value).data
+    const binding = receipt.safeParse(entry.value).data
     if (!binding || binding.session !== session || !sameModel(binding.model, model)) return
+    const last = binding.afterSwitch === undefined ? undefined : await this.lastSelection(session).catch(() => undefined)
     const release = await this.releaseFor(binding)
     if (release === null) return
-    if (release?.model && !sameModel(release.model, model)) await this.applyRelease(binding, release)
     await this.ctx.storage.remove(entry.key).catch(() => {})
+    if (last && last.id === binding.afterSwitch && sameModel(format(last.model), model)) return
+    // The operator may have selected a third model before the detached switch,
+    // or picked another one while the admission hook was reading history.
+    const stillSelected = async () => {
+      const live = ref.safeParse((await this.ctx.session.get({ sessionID: session })).model)
+      return live.success && sameModel(format(live.data), model)
+    }
+    if (last?.previous && sameModel(format(last.model), model) &&
+        (!release || last.time.created >= release.released)) {
+      const displaced = format(last.previous)
+      if (!release && await this.changing(binding.scope, binding.name)) return
+      const state = release ? undefined : await this.sessionState(session)
+      const expected = release?.model ?? state?.model
+      if ((!state || state.generation === binding.generation) &&
+          (!expected || !sameModel(displaced, expected))) {
+        if (!(await stillSelected())) return
+        if (state) await this.clear(state)
+        if (!(await stillSelected())) return
+        await this.switchModel(session, displaced)
+        return
+      }
+    }
+    if (!(await stillSelected())) return
+    if (release?.model && !sameModel(release.model, model)) await this.applyRelease(binding, release)
     return binding.generation
   }
 
@@ -609,9 +642,12 @@ export class ModelRuntime {
     )
     await this.ctx.session.hook("prompt", async (e) => {
       const info = await this.ctx.session.get({ sessionID: e.sessionID })
-      const current = ref.safeParse(info.model)
-      const deliveryGeneration = current.success && e.delivery === "queue" && e.prompt.text.startsWith("[Team message from ")
-        ? await this.reconcileDelivery(e.sessionID, e.prompt.text, format(current.data)) : undefined
+      let current = ref.safeParse(info.model)
+      let deliveryGeneration: string | undefined
+      if (current.success && e.delivery === "queue" && e.prompt.text.startsWith("[Team message from ")) {
+        deliveryGeneration = await this.reconcileDelivery(e.sessionID, e.prompt.text, format(current.data))
+        current = ref.safeParse((await this.ctx.session.get({sessionID: e.sessionID})).model)
+      }
       let state = await this.sessionState(e.sessionID)
       if (!state && info.parentID) {
         const match = /^You are "([^"]+)"[\s\S]*\nYour task:\n/.exec(

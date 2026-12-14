@@ -24,3 +24,4 @@ jobs:
       - run: bun run e2e --release-write-failure
       - run: bun run e2e --peer-delivery
       - run: bun run e2e --delayed-delivery
+      - run: bun run e2e --manual-delivery

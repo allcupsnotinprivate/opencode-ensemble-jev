@@ -942,6 +942,32 @@ test.each([
   expect(child.runtime.snapshot("child")).toBeUndefined()
 })
 
+test.each(["before native switch", "after native switch", "native no-op"])("queued message respects the picker: %s", async timing => {
+  const x = fixture()
+  const history: object[] = []
+  Object.assign(x.ctx.session, {context: async () => history})
+  const select = async (id: string) => {
+    const previous = x.info.model
+    if (previous.id === model(id).id) return
+    const selected = model(id)
+    history.push({id: String(history.length), type: "model-switched", time: {created: Date.now()}, model: selected, previous})
+    await x.ctx.session.switchModel({model: selected})
+  }
+  await x.runtime.setup()
+  await x.runtime.register("lead", "worker", decision())
+  await x.hooks.get("prompt")!({sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'}})
+  await x.hooks.get("retry")!({sessionID: "child", model: model("p/a"), error: {status: 503, message: "down"}, decision: {retry: false}})
+  expect(x.info.model.id).toBe("b")
+  if (timing === "native no-op") await select("p/a")
+  await x.teamMessage.execute({to: "worker", text: "hello"}, {sessionID: "lead"})
+  if (timing === "before native switch") await select("p/c")
+  await select("p/a")
+  if (timing === "after native switch") await select("p/c")
+  await x.hooks.get("prompt")!({sessionID: "child", delivery: "queue", prompt: {text: "[Team message from lead]: hello"}})
+  expect(x.info.model.id).toBe(timing === "native no-op" ? "a" : "c")
+  expect(x.runtime.snapshot("child")).toBeUndefined()
+})
+
 test.each(["lookup", "write", "cleanup", "scan"])("receipt %s failure preserves native message semantics", async fault => {
   const x = fixture()
   let sends = 0
