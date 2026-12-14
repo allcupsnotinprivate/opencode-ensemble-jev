@@ -406,6 +406,32 @@ test("a fresh instance restores the newest revision regardless of write order", 
   expect(await (fresh as any).readState("child")).toMatchObject(latest)
 })
 
+test.each([true, false])("a failed release-index read never authorizes failover (released: %s)", async released => {
+  const child = fixture(), lead = fixture()
+  lead.ctx.storage = child.ctx.storage
+  await child.runtime.setup()
+  await lead.runtime.setup()
+  await child.runtime.register("lead", "worker", decision())
+  await child.hooks.get("prompt")!({
+    sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'},
+  })
+  if (released)
+    await lead.teamMessage.execute({to: "worker", model: "p/c"}, {sessionID: "lead"})
+  const get = child.ctx.storage.get
+  child.ctx.storage.get = async k => {
+    if (k.startsWith("runtime-member-release-")) throw Error("offline")
+    return get(k)
+  }
+  const failure = { sessionID: "child", model: model("p/a"),
+    error: { status: 503, message: "down" }, decision: { retry: false } }
+  await child.hooks.get("retry")!(failure)
+  expect(child.switches).toEqual([])
+  expect(failure.decision.retry).toBe(false)
+  child.ctx.storage.get = get
+  await child.hooks.get("retry")!(failure)
+  expect(child.switches).toEqual(released ? [] : ["p/b"])
+})
+
 test.each(["retry", "prompt"])(
   "a delayed %s switch cannot outrank an explicit release",
   async (kind) => {
