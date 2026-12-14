@@ -223,15 +223,15 @@ export class ModelRuntime {
 
   private async switchManaged(state: State, model: string) {
     const priorRelease = await this.releaseFor(state)
-    if (priorRelease) {
-      await this.applyRelease(state, priorRelease)
+    if (priorRelease !== undefined) {
+      if (priorRelease) await this.applyRelease(state, priorRelease)
       return false
     }
     state.revision = Math.max(Date.now(), state.revision + 1)
     await this.switchModel(state.session, model)
     const release = await this.releaseFor(state)
-    if (release) {
-      await this.applyRelease(state, release)
+    if (release !== undefined) {
+      if (release) await this.applyRelease(state, release)
       return false
     }
     return true
@@ -312,24 +312,19 @@ export class ModelRuntime {
   }
 
   private async releaseFor(state: State) {
-    try {
-      for (const value of await Promise.all([
-        // The member record carries subsequent choices even after management
-        // ends. The session record survives reuse of the member name.
-        this.ctx.storage.get(this.memberReleaseKey(state.scope, state.name)),
-        this.ctx.storage.get(this.releaseKey(state.session)),
-      ])) {
-        const parsed = releaseState.safeParse(value)
-        if (parsed.success && parsed.data.generation === state.generation)
-          return parsed.data
-      }
-    } catch {
-      /* A storage outage cannot prove a release. */
+    const reads = await Promise.allSettled([
+      this.ctx.storage.get(this.memberReleaseKey(state.scope, state.name)),
+      this.ctx.storage.get(this.releaseKey(state.session)),
+    ])
+    let latest: z.infer<typeof releaseState> | undefined
+    for (const read of reads) {
+      if (read.status !== "fulfilled") continue
+      const release = releaseState.safeParse(read.value).data
+      if (release?.generation === state.generation &&
+          (!latest || release.released > latest.released)) latest = release
     }
-  }
-
-  private async released(state: State) {
-    return Boolean(await this.releaseFor(state))
+    // undefined: both reads rule out release. null: authority is unknown.
+    return latest ?? (reads.some(r => r.status === "rejected") ? null : undefined)
   }
 
   private async changing(scope: string, name: string) {
@@ -424,7 +419,9 @@ export class ModelRuntime {
   private async sessionState(session: string) {
     const state = await this.readState(session)
     if (!state) return
-    if (await this.released(state)) {
+    const release = await this.releaseFor(state)
+    if (release === null) return
+    if (release) {
       this.sessions.delete(session)
       this.requests.delete(session)
       return
@@ -738,8 +735,8 @@ export class ModelRuntime {
         latency_ms: Date.now() - started,
       })
       const finalRelease = await this.releaseFor(state)
-      if (finalRelease) {
-        await this.applyRelease(state, finalRelease)
+      if (finalRelease !== undefined) {
+        if (finalRelease) await this.applyRelease(state, finalRelease)
         e.decision = { retry: false }
         return
       }
