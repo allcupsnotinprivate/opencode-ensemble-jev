@@ -20,6 +20,13 @@ const runtimeState = z.strictObject({
   revision: z.number().nonnegative(),
 })
 type State = z.infer<typeof runtimeState>
+type Binding = Pick<State, "session" | "scope" | "name" | "generation">
+const identity = z.object(runtimeState.pick({ session: true, scope: true, name: true, generation: true }).shape)
+const deliveryFence = identity.extend({ model: z.string() })
+const deliveryText = (sender: string, input: Record<string, unknown>) => {
+  const prefix = input.approve ? "[Plan Approved] " : input.reject ? `[Plan Rejected: ${input.reject}] ` : ""
+  return `[Team message from ${sender}]: ${prefix}${input.text}`
+}
 const pendingState = z.strictObject({
   generation: z.string().min(1),
   tier: z.enum(tiers),
@@ -193,6 +200,9 @@ export class ModelRuntime {
       scope: parent, name,
     }).catch(() => {})
     if (pending.managed === false) {
+      await this.ctx.storage.set(this.memberKey(parent, name), {
+        scope: parent, name, session: child, generation: pending.generation, model: pending.model,
+      }).catch(() => {})
       await this.cancel(parent, name)
       return
     }
@@ -260,7 +270,7 @@ export class ModelRuntime {
   }
 
   private async applyRelease(
-    state: State,
+    state: Binding,
     release: z.infer<typeof releaseState>,
   ) {
     this.sessions.delete(state.session)
@@ -336,7 +346,7 @@ export class ModelRuntime {
     return this.sessions.get(session)
   }
 
-  private async releaseFor(state: State) {
+  private async releaseFor(state: Binding) {
     const reads = await Promise.allSettled([
       this.ctx.storage.get(this.memberReleaseKey(state.scope, state.name)),
       this.ctx.storage.get(this.releaseKey(state.session)),
@@ -400,6 +410,7 @@ export class ModelRuntime {
 
   private async releaseMember(scope: string, name: string, model: string) {
     let assigned: State | undefined
+    let unmanaged: Binding | undefined
     let generation = this.pending.get(key(scope, name))?.generation
     let previous: z.infer<typeof releaseState> | undefined
     try {
@@ -412,6 +423,7 @@ export class ModelRuntime {
         this.ctx.storage.get(this.memberReleaseKey(scope, name)),
       ])
       assigned = runtimeState.safeParse(member).data
+      if (!assigned) unmanaged = identity.safeParse(member).data
       previous = releaseState.safeParse(release).data
     } catch {
       /* The bounded in-memory index below remains available. */
@@ -425,7 +437,14 @@ export class ModelRuntime {
     if (assigned && (!generation || assigned.generation === generation)) {
       await this.clear(assigned, model)
       await this.cancel(scope, name)
-      return assigned.session
+      return identity.parse(assigned)
+    }
+    if (unmanaged && (!generation || unmanaged.generation === generation)) {
+      await this.publishRelease(scope, name, {
+        released: Date.now(), generation: unmanaged.generation, session: unmanaged.session, model,
+      })
+      await this.cancel(scope, name)
+      return unmanaged
     }
     // A second explicit change still belongs to the released generation,
     // even though clear() removed its managed-state records.
@@ -438,7 +457,7 @@ export class ModelRuntime {
       released: Date.now(), generation, model, ...(session ? { session } : {}),
     })
     await this.cancel(scope, name)
-    return session
+    if (session && generation) return { scope, name, session, generation }
   }
 
   private async sessionState(session: string) {
@@ -460,43 +479,58 @@ export class ModelRuntime {
   // Ensemble queues delivery after reapplying the member's spawn model. The
   // prompt API exposes no caller ID. Correlate that queue entry to the native
   // tool call; a model ID or a prompt prefix on its own is not provenance.
-  private deliveryKey(session: string, text: string) {
-    const digest = hash(text)
-    // Bounded slots per session, including calls Ensemble declines to deliver.
-    return { key: `${this.stateKey(session)}-delivery-${digest.slice(0, 2)}`, digest }
+  private async messageTarget(sender: string, name: string) {
+    const peer = participant.safeParse(await this.ctx.storage.get(this.participantKey(sender))).data
+    const scope = peer?.scope ?? sender
+    const [member, release] = await Promise.all([
+      this.ctx.storage.get(this.memberKey(scope, name)),
+      this.ctx.storage.get(this.memberReleaseKey(scope, name)),
+    ])
+    const binding = identity.safeParse(member).data
+    const explicit = releaseState.safeParse(release).data
+    const from = peer?.name ?? "lead"
+    if (explicit?.model && explicit.session && explicit.generation &&
+        (!binding || explicit.generation === binding.generation))
+      return { from, target: { scope, name, model: explicit.model, session: explicit.session, generation: explicit.generation } }
+    const managed = runtimeState.safeParse(member).data
+    if (managed && binding) return { from, target: { ...binding, model: managed.attempted[0] } }
+    const unmanaged = deliveryFence.safeParse(member).data
+    if (unmanaged) return { from, target: unmanaged }
   }
 
-  private async rememberDelivery(sender: string, input: Record<string, unknown>) {
-    if (typeof input.to !== "string" || input.to === "lead" || typeof input.text !== "string") return
-    try {
-      let scope = sender, from = "lead"
-      const member = (scope: string) => this.ctx.storage.get(this.memberKey(scope, input.to as string))
-      let target = runtimeState.safeParse(await member(scope)).data
-      if (!target) {
-        const peer = participant.safeParse(
-          await this.ctx.storage.get(this.participantKey(sender)),
-        ).data ?? await this.sessionState(sender)
-        if (!peer) return
-        scope = peer.scope
-        from = peer.name
-        target = runtimeState.safeParse(await member(scope)).data
-      }
-      if (!target) return
-      const prefix = input.approve ? "[Plan Approved] " : input.reject ? "[Plan Rejected] " : ""
-      const { key, digest } = this.deliveryKey(target.session, `[Team message from ${from}]: ${prefix}${input.text}`)
-      await this.ctx.storage.set(key, { generation: target.generation, digest, until: Date.now() + 60_000 })
-    } catch { /* No correlation: respect the host's selection. */ }
+  private fencePrefix(session: string, text: string, model: string) {
+    return `runtime-delivery-v1-${hash(key(session, JSON.stringify([text, canonical(model)])))}-`
   }
 
-  private async consumeDelivery(state: State, text: string) {
-    const { key, digest } = this.deliveryKey(state.session, text)
+  private async forwardDelivery<T>(binding: z.infer<typeof deliveryFence>, text: string, dispatch: () => Promise<T>) {
+    const fence = this.fencePrefix(binding.session, text, binding.model) + crypto.randomUUID()
+    await this.ctx.storage.set(fence, binding)
     try {
-      const receipt = z.object({ generation: z.string(), digest: z.string(), until: z.number() })
-        .safeParse(await this.ctx.storage.get(key)).data
-      if (!receipt || receipt.generation !== state.generation || receipt.digest !== digest) return false
-      await this.ctx.storage.remove(key)
-      return receipt.until >= Date.now()
-    } catch { return false }
+      const result = await dispatch()
+      // Ensemble 0.21.5 queues no native switch for stored/declined messages.
+      if (z.object({ content: z.string() }).safeParse(result).data?.content !== `Message sent to ${binding.name}.`)
+        await this.ctx.storage.remove(fence)
+      return result
+    } catch (error) {
+      await this.ctx.storage.remove(fence)
+      throw error
+    }
+  }
+
+  // Ensemble's executor acknowledges a send before its native switchModel
+  // finishes. Its next operation is the queued prompt. Reconcile *there*,
+  // across instances, rather than treating the executor's return as a fence.
+  private async reconcileDelivery(session: string, text: string, model: string) {
+    const page = await this.ctx.storage.scan({ prefix: this.fencePrefix(session, text, model), limit: 1 })
+    const entry = page.entries[0]
+    if (!entry) return
+    const binding = deliveryFence.parse(entry.value)
+    if (binding.session !== session || !sameModel(binding.model, model)) return
+    const release = await this.releaseFor(binding)
+    if (release === null) throw new Error("Cannot verify the queued Ensemble model change")
+    if (release?.model && !sameModel(release.model, model)) await this.applyRelease(binding, release)
+    await this.ctx.storage.remove(entry.key)
+    return binding.generation
   }
 
   async setup() {
@@ -513,18 +547,22 @@ export class ModelRuntime {
             })
             .safeParse(input)
           if (!parsed.success) {
-            if (input.model === undefined) await this.rememberDelivery(context.sessionID, input)
+            if (input.model === undefined && typeof input.text === "string" && typeof input.to === "string" && input.to !== "lead") {
+              const dest = await this.messageTarget(context.sessionID, input.to)
+              if (dest) return this.forwardDelivery(dest.target, deliveryText(dest.from, input), () => execute(input, context))
+            }
             return execute(input, context)
           }
           return ordered(this.memberKey(context.sessionID, parsed.data.to), async () => {
             const owner = crypto.randomUUID()
             const settle = async () => {
-              const session = await this.releaseMember(
+              const binding = await this.releaseMember(
                 context.sessionID,
                 parsed.data.to,
                 parsed.data.model,
               )
-              if (session) await this.switchModel(session, parsed.data.model)
+              if (binding) await this.switchModel(binding.session, parsed.data.model)
+              return binding
             }
             await this.ctx.storage.set(
               this.changeKey(context.sessionID, parsed.data.to, owner),
@@ -549,8 +587,11 @@ export class ModelRuntime {
                 },
                 context,
               )
-              await settle()
-              return await execute({ ...input, model: undefined }, context)
+              const binding = await settle()
+              const message = { ...input, model: undefined }
+              if (!binding) return await execute(message, context)
+              return await this.forwardDelivery({ ...binding, model: parsed.data.model },
+                deliveryText("lead", input), () => execute(message, context))
             } finally {
               try {
                 await this.ctx.storage.remove(
@@ -567,6 +608,9 @@ export class ModelRuntime {
     )
     await this.ctx.session.hook("prompt", async (e) => {
       const info = await this.ctx.session.get({ sessionID: e.sessionID })
+      const current = ref.safeParse(info.model)
+      const deliveryGeneration = current.success && e.delivery === "queue" && e.prompt.text.startsWith("[Team message from ")
+        ? await this.reconcileDelivery(e.sessionID, e.prompt.text, format(current.data)) : undefined
       let state = await this.sessionState(e.sessionID)
       if (!state && info.parentID) {
         const match = /^You are "([^"]+)"[\s\S]*\nYour task:\n/.exec(
@@ -578,8 +622,7 @@ export class ModelRuntime {
         }
       }
       if (!state) return
-      const current = ref.safeParse(info.model)
-      const delivery = e.delivery === "queue" && await this.consumeDelivery(state, e.prompt.text)
+      const delivery = deliveryGeneration === state.generation
       if (
         current.success &&
         !sameModel(format(current.data), state.model) &&

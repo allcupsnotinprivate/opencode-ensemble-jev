@@ -23,3 +23,4 @@ jobs:
       - run: npm pack --dry-run
       - run: bun run e2e --release-write-failure
       - run: bun run e2e --peer-delivery
+      - run: bun run e2e --delayed-delivery
