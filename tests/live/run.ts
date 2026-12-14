@@ -14,10 +14,11 @@ const partialModelChange = process.argv.includes("--partial-model-change")
 const releaseFault = process.argv.includes("--release-write-failure")
 const explicitChange =
   process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault
+const peerDelivery = process.argv.includes("--peer-delivery")
 const failover =
-  process.argv.includes("--failover") || failover404 || explicitChange
+  process.argv.includes("--failover") || failover404 || explicitChange || peerDelivery
 const rotation = process.argv.includes("--rotation")
-const reassert = process.argv.includes("--failover")
+const reassert = process.argv.includes("--failover") || peerDelivery
 const root = await realpath(await mkdtemp(join(tmpdir(), "jev-live-")))
 const repo = join(root, "repo")
 await mkdir(join(repo, ".opencode"), { recursive: true })
@@ -39,7 +40,9 @@ if (explicitChange)
       ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Approve this plan",approve:true,force:true})'
       : 'return await tools.team_message({to:"second",model:"fixture/fast",text:"Continue after the explicit model change.",force:true})',
    )
-if (reassert)
+if (peerDelivery)
+  steps[1] = 'return await tools.team_spawn({name:"first",agent:"build",model:"fixture/strong",prompt:"Implement payment migration."})'
+else if (reassert)
   steps.splice(5, 0, 'return await tools.team_message({to:"second",text:"Confirm the fallback model.",force:true})')
 if (partialModelChange)
   steps.splice(
@@ -79,6 +82,7 @@ let failedFast = false
 const firstReported = Promise.withResolvers<void>()
 const explicitChanged = Promise.withResolvers<void>()
 const followupModel = Promise.withResolvers<string>()
+const fallbackStarted = Promise.withResolvers<void>(), peerIssued = Promise.withResolvers<void>()
 let explicitRequested = false
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -90,8 +94,12 @@ const server = Bun.serve({
       messages?: unknown
     }
     const primary = body.tools?.some((t) => t.function.name === "execute")
+    if (peerDelivery && primary && body.model === "fast-b" && !childSteps.has("fast-b")) {
+      fallbackStarted.resolve()
+      await Promise.race([peerIssued.promise, Bun.sleep(7000)])
+    }
     if (reassert && primary && body.model !== "lead" &&
-        JSON.stringify(body.messages).includes("[Team message from lead]: Confirm the fallback model."))
+        JSON.stringify(body.messages).includes(`[Team message from ${peerDelivery ? "first" : "lead"}]: Confirm the fallback model.`))
       followupModel.resolve(body.model)
     if (failover && primary && body.model === "fast" && !failedFast) {
       failedFast = true
@@ -138,6 +146,7 @@ const server = Bun.serve({
       explicitRequested = true
     if (!probe && primary && body.model !== "lead") {
       const n = childSteps.get(body.model) ?? 0
+      if (peerDelivery && body.model === firstModel && n === 4) peerIssued.resolve()
       childSteps.set(body.model, n + 1)
       if (body.model === firstModel && n === 0) {
         direct = {
@@ -151,11 +160,14 @@ const server = Bun.serve({
       } else if (body.model === firstModel && n <= 2) {
         action = 'return await tools.team_claim({task_id:"nonexistent"})'
       } else if (body.model === firstModel && n === 3) {
+        if (peerDelivery) await Promise.race([fallbackStarted.promise, Bun.sleep(7000)])
         action = `const board=await tools.team_tasks_add({tasks:[{content:"Update docs"},{content:"Review payment migration"}]});
 const ids=JSON.stringify(board).match(/task_[a-z0-9_]+/g);
 if(!ids || ids.length<2)throw Error("missing fixture tasks");
 for(const task_id of ids.slice(0,2))await tools.team_tasks_complete({task_id});
 return "Board complete"`
+        if (peerDelivery)
+          action = 'await tools.team_message({to:"second",text:"Confirm the fallback model."});\n' + action
       } else if (!reported.has(body.model)) {
         reported.add(body.model)
         action =

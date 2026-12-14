@@ -22,3 +22,4 @@ jobs:
       - run: bun run e2e --probe && bun run e2e && bun run e2e --decisions && bun run e2e --broken && bun run e2e --invalid && bun run e2e --rotation && bun run e2e --failover && bun run e2e --failover-404 && bun run e2e --explicit-model-change && bun run e2e --partial-model-change
       - run: npm pack --dry-run
       - run: bun run e2e --release-write-failure
+      - run: bun run e2e --peer-delivery

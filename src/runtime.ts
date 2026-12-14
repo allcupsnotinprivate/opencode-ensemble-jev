@@ -25,7 +25,9 @@ const pendingState = z.strictObject({
   tier: z.enum(tiers),
   model: z.string().min(1),
   created: z.number().nonnegative(),
+  managed: z.boolean().optional(), // absent in existing router-managed bindings
 })
+const participant = z.object({ scope: z.string(), name: z.string() })
 const releaseState = z.strictObject({
   released: z.number().nonnegative(),
   generation: z.string().min(1).optional(),
@@ -108,6 +110,10 @@ export class ModelRuntime {
     return `runtime-state-v1-${hash(this.ctx.location.project.id)}-${hash(session)}`
   }
 
+  private participantKey(session: string) {
+    return `runtime-peer-v1-${hash(this.ctx.location.project.id)}-${hash(session)}`
+  }
+
   private memberKey(scope: string, name: string) {
     return `runtime-member-v1-${hash(this.ctx.location.project.id)}-${hash(key(scope, name))}`
   }
@@ -129,10 +135,6 @@ export class ModelRuntime {
   }
 
   async register(session: string, name: string, decision: RoutingDecision) {
-    if (decision.source === "user") {
-      await this.cancel(session, name)
-      return
-    }
     const now = Date.now()
     for (const [k, v] of this.pending)
       if (now - v.created > 300_000) this.pending.delete(k)
@@ -141,6 +143,7 @@ export class ModelRuntime {
       tier: decision.tier,
       model: decision.model,
       created: now,
+      managed: decision.source !== "user",
     }
     this.pending.set(key(session, name), pending)
     if (this.pending.size > 512)
@@ -181,6 +184,15 @@ export class ModelRuntime {
       }
     }
     if (!pending || Date.now() - pending.created > 300_000) {
+      await this.cancel(parent, name)
+      return
+    }
+    // Sender identity outlives model management. Explicit-model teammates
+    // also send native messages that reapply the recipient's spawn model.
+    await this.ctx.storage.set(this.participantKey(child), {
+      scope: parent, name,
+    }).catch(() => {})
+    if (pending.managed === false) {
       await this.cancel(parent, name)
       return
     }
@@ -461,7 +473,9 @@ export class ModelRuntime {
       const member = (scope: string) => this.ctx.storage.get(this.memberKey(scope, input.to as string))
       let target = runtimeState.safeParse(await member(scope)).data
       if (!target) {
-        const peer = await this.sessionState(sender)
+        const peer = participant.safeParse(
+          await this.ctx.storage.get(this.participantKey(sender)),
+        ).data ?? await this.sessionState(sender)
         if (!peer) return
         scope = peer.scope
         from = peer.name
