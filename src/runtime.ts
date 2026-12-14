@@ -221,12 +221,13 @@ export class ModelRuntime {
     })
   }
 
-  private async switchManaged(state: State, model: string) {
+  private async switchManaged(state: State, model: string, verifyHost = false) {
     const priorRelease = await this.releaseFor(state)
     if (priorRelease !== undefined) {
       if (priorRelease) await this.applyRelease(state, priorRelease)
       return false
     }
+    if (verifyHost && !(await this.hostStillManaged(state))) return false
     state.revision = Math.max(Date.now(), state.revision + 1)
     await this.switchModel(state.session, model)
     const release = await this.releaseFor(state)
@@ -235,6 +236,15 @@ export class ModelRuntime {
       return false
     }
     return true
+  }
+
+  private async hostStillManaged(state: State) {
+    const info = await this.ctx.session.get({ sessionID: state.session })
+    const selected = ref.safeParse(info.model)
+    if (!selected.success) return false
+    if (sameModel(format(selected.data), state.model)) return true
+    await this.clear(state)
+    return false
   }
 
   private async applyRelease(
@@ -642,14 +652,18 @@ export class ModelRuntime {
       const beforeResponse =
         request && sameModel(request.model, current) && !request.responded
       if (e.error.status === undefined && !beforeResponse) return
+      // e.model belongs to the failed request, not necessarily the live
+      // session. The operator may have switched models while it was running.
+      if (!(await this.hostStillManaged(state))) {
+        e.decision = { retry: false }
+        return
+      }
       if (!sameModel(current, state.model)) {
-        const selected = ref.safeParse((await this.ctx.session.get({ sessionID: e.sessionID })).model)
-        if (!selected.success || !sameModel(format(selected.data), state.model) ||
-            !sameModel(current, state.attempted[0])) {
+        if (!sameModel(current, state.attempted[0])) {
           await this.clear(state)
           return
         }
-        if (!(await this.switchManaged(state, state.model))) {
+        if (!(await this.switchManaged(state, state.model, true))) {
           e.decision = { retry: false }
           return
         }
@@ -698,7 +712,7 @@ export class ModelRuntime {
       const previousModel = state.model
       let switched: boolean
       try {
-        switched = await this.switchManaged(state, next.model)
+        switched = await this.switchManaged(state, next.model, true)
       } catch {
         e.decision = { retry: false }
         await this.r.audit.record({

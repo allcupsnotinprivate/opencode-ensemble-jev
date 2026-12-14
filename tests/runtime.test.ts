@@ -645,6 +645,24 @@ test("a catalog read failure is not reported as model-pool exhaustion", async ()
   })
 })
 
+test.each(["before retry", "during catalog read"])("a direct host switch %s wins over a late request failure", async when => {
+  const { runtime, hooks, info, r, switches } = fixture()
+  r.models = new ModelPool(config({ models: { fast: ["p/a", "p/b", "p/c"] } }))
+  await runtime.setup()
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({ sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'} })
+  const failure = (id: string) => ({ sessionID: "child", model: model(id),
+    error: { status: 503, message: "down" }, decision: { retry: true } })
+  await hooks.get("retry")!(failure("p/a"))
+  if (when === "before retry") info.model = model("p/a")
+  else r.available = async () => { info.model = model("p/a"); return ["p/a", "p/b", "p/c"] }
+  const late = failure("p/b")
+  await hooks.get("retry")!(late)
+  expect(switches).toEqual(["p/b"])
+  expect(info.model).toEqual(model("p/a"))
+  expect(late.decision.retry).toBe(false)
+})
+
 test("a message error after Ensemble's model update still releases management", async () => {
   const { runtime, hooks, info, teamMessage } = fixture()
   const calls: unknown[] = []
