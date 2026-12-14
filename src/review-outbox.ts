@@ -33,7 +33,9 @@ export class ReviewOutbox {
     await this.flush()
   }
   async enqueue(item: Review) {
-    const key = this.prefix + hash(JSON.stringify([item.sid, item.task]))
+    // Independent delivery receipts: acknowledging light must never delete a
+    // pending deep instruction, including when another instance is replaying it.
+    const key = this.prefix + hash(JSON.stringify([item.sid, item.task, item.level]))
     // Queue before the first durable write: a transient storage outage must not
     // discard the only reference to a newly selected review.
     this.queue.set(key, item)
@@ -58,7 +60,7 @@ export class ReviewOutbox {
         await this.ctx.session.instructions.entry.put({
           sessionID: item.lead,
           key: `jev-${key}`,
-          value: `Additional review: ${item.level}. Target: ${label}; worker session: ${item.sid}. Mandatory tests and Git checks still required.`,
+          value: `Additional review: ${item.level}. Target: ${label}; worker session: ${item.sid}. Apply the strongest review requested for this target. Mandatory tests and Git checks still required.`,
         })
         await this.ctx.storage.remove(key)
         this.queue.delete(key)

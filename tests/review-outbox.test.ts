@@ -37,6 +37,7 @@ function fixture() {
     record: async () => {},
   } as any)
   return {
+    ctx,
     outbox,
     store,
     delivered,
@@ -44,6 +45,27 @@ function fixture() {
     setDeliveryAvailable: (value: boolean) => (deliveryAvailable = value),
   }
 }
+
+test("acknowledging a slow light review cannot replace a deep review", async () => {
+  const { ctx, outbox, store, setStorageAvailable } = fixture()
+  setStorageAvailable(true)
+  const instructions = new Map<string, string>()
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  ctx.session.instructions.entry.put = async (input: unknown) => {
+    const {key, value} = input as {key: string; value: string}
+    if (value.includes("review: light")) { started.resolve(); await finish.promise }
+    instructions.set(key, value)
+  }
+  const target = {sid: "child", lead: "lead", task: "board:1"}
+  const light = outbox.enqueue({...target, level: "light"})
+  await started.promise
+  await outbox.enqueue({...target, level: "deep"})
+  finish.resolve()
+  await light
+  expect([...instructions.values()].some(v => v.includes("review: deep"))).toBe(true)
+  expect(store.size).toBe(0)
+  await outbox.close()
+})
 
 test("the first durable-write failure remains queued and retries after recovery", async () => {
   const { outbox, store, delivered, setStorageAvailable, setDeliveryAvailable } =
