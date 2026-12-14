@@ -289,23 +289,26 @@ export class ModelRuntime {
       const parsed = runtimeState.safeParse(
         await this.ctx.storage.get(this.stateKey(session)),
       )
-      if (parsed.success) {
-        let latest = parsed.data
-        const consider = (candidate?: State) => {
-          if (candidate?.generation === latest.generation &&
-              (candidate.revision > latest.revision ||
-                (candidate.revision === latest.revision &&
-                 candidate.attempted.length > latest.attempted.length))) latest = candidate
-        }
-        let after: string | undefined
-        do {
-          const page = await this.ctx.storage.scan({
-            prefix: `${this.stateKey(session)}-rev-`, after, limit: 100,
-          })
-          for (const entry of page.entries) consider(runtimeState.safeParse(entry.value).data)
-          after = page.next
-        } while (after)
-        consider(this.sessions.get(session))
+      // Revisions are self-contained and scoped to the child session ID.
+      // The first binding write may have failed before storage recovered.
+      let latest = parsed.data
+      const consider = (candidate?: State) => {
+        if (candidate?.session !== session) return
+        if (!latest || (latest.generation === candidate.generation &&
+            (candidate.revision > latest.revision ||
+             (candidate.revision === latest.revision &&
+              candidate.attempted.length > latest.attempted.length)))) latest = candidate
+      }
+      let after: string | undefined
+      do {
+        const page = await this.ctx.storage.scan({
+          prefix: `${this.stateKey(session)}-rev-`, after, limit: 100,
+        })
+        for (const entry of page.entries) consider(runtimeState.safeParse(entry.value).data)
+        after = page.next
+      } while (after)
+      consider(this.sessions.get(session))
+      if (latest) {
         const state: State = {
           ...latest,
           attempted: latest.attempted.includes(latest.model)
