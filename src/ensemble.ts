@@ -9,6 +9,26 @@ import { promisify } from "node:util"
 import { roleList } from "./routing/policy"
 const git = promisify(execFile)
 type Session = Awaited<ReturnType<Plugin.Context["session"]["get"]>>
+async function verifiedCheckout(child: Session, parent: Session) {
+  const rule = child.permissions?.find(p =>
+    p.action === "edit" && p.effect === "allow" &&
+    p.resource.startsWith("/") && p.resource.endsWith("/**"))
+  if (!rule) return
+  try {
+    const [target, shared, current, list] = await Promise.all([
+      realpath(rule.resource.slice(0, -3)),
+      realpath(parent.location.directory),
+      realpath(child.location.directory),
+      git("git", ["worktree", "list", "--porcelain", "-z"], {
+        cwd: parent.location.directory,
+      }),
+    ])
+    if (target !== shared && list.stdout.split("\0").includes(`worktree ${target}`))
+      return { target, shared, current }
+  } catch {
+    // Missing or unverifiable checkout: leave the writer blocked.
+  }
+}
 function isWriter(child: Session) {
   if (!child.parentID || !child.title?.endsWith(" teammate)")) return false
   // Ensemble marks read-only teammates by denying both edit and shell.
@@ -166,67 +186,28 @@ export async function ensemble(
       const child = await ctx.session.get({ sessionID: e.sessionID })
       if (!child.parentID || !isWriter(child)) return
       const parent = await ctx.session.get({ sessionID: child.parentID })
-      if (child.location.directory === parent.location.directory) {
-        // Some V2 hosts create the worktree but retain the parent's location.
-        // Only accept Ensemble's server-created permission path, and verify it
-        // against Git's checkout inventory before admitting the first task.
-        const path = child.permissions
-          ?.find(
-            (p) =>
-              p.action === "edit" &&
-              p.effect === "allow" &&
-              p.resource.startsWith("/") &&
-              p.resource.endsWith("/**"),
-          )
-          ?.resource.slice(0, -3)
-        if (path) {
-          try {
-            const [target, shared, list] = await Promise.all([
-              realpath(path),
-              realpath(parent.location.directory),
-              git("git", ["worktree", "list", "--porcelain", "-z"], {
-                cwd: parent.location.directory,
-              }),
-            ])
-            if (
-              target !== shared &&
-              list.stdout.split("\0").includes(`worktree ${target}`)
-            ) {
-              await ctx.session.move({
-                sessionID: e.sessionID,
-                directory: target,
-              })
-              return // queued before prompt admission; dispatch guard checks the effective location
-            }
-          } catch {
-            /* use the fail-closed rule below */
-          }
-        }
-        await ctx.session.update({
-          sessionID: e.sessionID,
-          permissions: [{ action: "*", resource: "*", effect: "deny" }],
-        })
-        e.prompt.text =
-          "Worktree isolation failed. Stop and report the failure without using tools."
+      const checkout = await verifiedCheckout(child, parent)
+      if (checkout && checkout.current === checkout.target) return
+      if (checkout && checkout.current === checkout.shared) {
+        await ctx.session.move({ sessionID: e.sessionID, directory: checkout.target })
+        return // dispatch independently confirms the effective location
       }
+      await ctx.session.update({
+        sessionID: e.sessionID,
+        permissions: [{ action: "*", resource: "*", effect: "deny" }],
+      })
+      e.prompt.text =
+        "Worktree isolation failed. Stop and report the failure without using tools."
     })
   if (r.c.parallelism.requireWorktreeForWriters)
     await ctx.session.hook("context", async (e) => {
       const child = await ctx.session.get({ sessionID: e.sessionID })
       if (!isWriter(child)) return
-      const path = child.permissions
-        ?.find(
-          (p) =>
-            p.action === "edit" &&
-            p.effect === "allow" &&
-            p.resource.startsWith("/") &&
-            p.resource.endsWith("/**"),
-        )
-        ?.resource.slice(0, -3)
+      const parent = await ctx.session.get({ sessionID: child.parentID! })
+      const checkout = await verifiedCheckout(child, parent)
       if (
-        !path ||
-        path !== child.location.directory ||
-        path !== ctx.location.directory
+        !checkout || checkout.current !== checkout.target ||
+        checkout.target !== await realpath(ctx.location.directory).catch(() => undefined)
       ) {
         e.tools = {}
         e.system.push({
