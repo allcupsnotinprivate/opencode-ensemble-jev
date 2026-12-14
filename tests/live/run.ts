@@ -10,8 +10,9 @@ const broken = process.argv.includes("--broken")
 const invalid = process.argv.includes("--invalid")
 const failover404 = process.argv.includes("--failover-404")
 const partialModelChange = process.argv.includes("--partial-model-change")
+const releaseFault = process.argv.includes("--release-write-failure")
 const explicitChange =
-  process.argv.includes("--explicit-model-change") || partialModelChange
+  process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault
 const failover =
   process.argv.includes("--failover") || failover404 || explicitChange
 const rotation = process.argv.includes("--rotation")
@@ -247,7 +248,7 @@ try {
       ? resolve("tests/live/probe")
       : decisions
         ? resolve("tests/live/decisions")
-        : resolve(process.env.PACKED_PLUGIN ?? "."),
+        : releaseFault ? resolve("tests/live/release-write-failure") : resolve(process.env.PACKED_PLUGIN ?? "."),
   ]
   if (broken) plugins.push(resolve("tests/live/broken-worktree"))
   await writeFile(
@@ -417,6 +418,8 @@ try {
     if (reassert)
       assert.equal(await Promise.race([followupModel.promise, Promise.resolve("missing")]), "fast-b")
     if (explicitChange) {
+      if (releaseFault)
+        assert.equal(await Bun.file(join(root, "state/release-fault")).text(), "injected")
       if (partialModelChange)
         assert(
           toolReplies.some((t) => t.includes("not in plan approval mode")),
