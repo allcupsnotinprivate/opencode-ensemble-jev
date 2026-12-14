@@ -13,6 +13,7 @@ import { type Level } from "./config"
 import { questions } from "./routing/policy"
 import { DecisionError } from "./jev/client"
 import { ReviewOutbox } from "./review-outbox"
+import { isTeammate } from "./membership"
 
 const digest = (s: string) =>
   createHash("sha256").update(s).digest("hex").slice(0, 16)
@@ -47,7 +48,7 @@ export async function lifecycle(ctx: Plugin.Context, r: Router) {
     const text = e.prompt.text
     if (text.startsWith('You are "') && text.includes("\nYour task:\n")) {
       const s = await ctx.session.get({ sessionID: e.sessionID })
-      if (!s.parentID || !s.title?.endsWith(" teammate)")) return
+      if (!s.parentID || !(await isTeammate(ctx, e.sessionID, s))) return
       const description = text.split("\nYour task:\n").at(-1)!
       const record = {
         task: digest(description),

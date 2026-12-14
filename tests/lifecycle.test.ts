@@ -16,7 +16,9 @@ test("reviews each board task separately; retries failed delivery without reasse
   let metadata: unknown = {}
   const ctx = {
     location: { project: { id: "project" } },
+    rpc: () => ({teamContext: async () => ({team: "fixture"})}),
     storage: {
+      get: async () => true,
       set: async (k: string, v: unknown) => {
         store.set(k, v)
       },

@@ -17,10 +17,14 @@ test("dispatch requires a registered checkout even when the child already moved"
     git("-c", "user.name=fixture", "-c", "user.email=t@example.org",
       "commit", "-qm", "root", "--allow-empty")
     const hooks = new Map<string, Function>()
-    const child = { parentID: "lead", title: "Worker (@build teammate)",
+    const child = { parentID: "lead", title: "Renamed",
       permissions: [{ action: "edit", resource: `${target}/**`, effect: "allow" }],
       location: { directory: target } }
-    const ctx = { location: child.location, tool: { transform() {} }, session: {
+    const members = new Map()
+    const ctx = { location: child.location, tool: { transform() {} },
+      rpc: () => ({teamContext: async () => ({team: "fixture"})}),
+      storage: {get: (k: string) => members.get(k), set: (k: string, v: unknown) => members.set(k,v)},
+      session: {
       hook: (key: string, fn: Function) => hooks.set(key, fn),
       get: async ({sessionID}: {sessionID: string}) => sessionID === "worker"
         ? child : { location: {directory: repo} },
@@ -32,6 +36,7 @@ test("dispatch requires a registered checkout even when the child already moved"
       return Object.keys(event.tools)
     }
     expect(await tools()).toEqual([])
+    expect(members.get("ensemble-child-v1-worker")).toBe(true)
     git("worktree", "add", "--quiet", "--detach", target)
     expect(await tools()).toEqual(["edit"])
   } finally { await rm(root, { recursive: true, force: true }) }
