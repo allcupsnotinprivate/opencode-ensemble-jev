@@ -406,6 +406,25 @@ test("a fresh instance restores the newest revision regardless of write order", 
   expect(await (fresh as any).readState("child")).toMatchObject(latest)
 })
 
+test("a fresh instance restores a successful failover after the first binding write failed", async () => {
+  const { runtime, ctx, hooks, r } = fixture()
+  const set = ctx.storage.set
+  let fault = true
+  ctx.storage.set = async (k, v) => {
+    if (fault && k.startsWith("runtime-state-")) { fault = false; throw Error("offline") }
+    return set(k, v)
+  }
+  await runtime.setup()
+  await runtime.register("lead", "worker", decision())
+  await hooks.get("prompt")!({ sessionID: "child", prompt: {text: 'You are "worker"\nYour task:\nDocs'} })
+  await hooks.get("retry")!({ sessionID: "child", model: model("p/a"),
+    error: { status: 503, message: "down" }, decision: { retry: false } })
+  const fresh = new ModelRuntime(ctx as any, r as any)
+  expect(await (fresh as any).sessionState("child")).toMatchObject({
+    model: "p/b", attempted: ["p/a", "p/b"],
+  })
+})
+
 test.each([true, false])("a failed release-index read never authorizes failover (released: %s)", async released => {
   const child = fixture(), lead = fixture()
   lead.ctx.storage = child.ctx.storage
