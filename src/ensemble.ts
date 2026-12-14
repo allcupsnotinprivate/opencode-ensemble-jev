@@ -16,15 +16,16 @@ async function verifiedCheckout(child: Session, parent: Session) {
     p.resource.startsWith("/") && p.resource.endsWith("/**"))
   if (!rule) return
   try {
-    const [target, shared, current, list] = await Promise.all([
+    const cwd = parent.location.directory
+    const [target, shared, current, list, parentRoot] = await Promise.all([
       realpath(rule.resource.slice(0, -3)),
       realpath(parent.location.directory),
       realpath(child.location.directory),
-      git("git", ["worktree", "list", "--porcelain", "-z"], {
-        cwd: parent.location.directory,
-      }),
+      git("git", ["worktree", "list", "--porcelain", "-z"], { cwd }),
+      git("git", ["rev-parse", "--show-toplevel"], { cwd })
+        .then(({ stdout }) => realpath(stdout.replace(/\n$/, ""))),
     ])
-    if (target !== shared && list.stdout.split("\0").includes(`worktree ${target}`))
+    if (target !== parentRoot && list.stdout.split("\0").includes(`worktree ${target}`))
       return { target, shared, current }
   } catch {
     // Missing or unverifiable checkout: leave the writer blocked.
