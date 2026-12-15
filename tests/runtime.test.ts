@@ -942,7 +942,7 @@ test.each([
   expect(child.runtime.snapshot("child")).toBeUndefined()
 })
 
-test.each(["before native switch", "after native switch", "native no-op"])("queued message respects the picker: %s", async timing => {
+test.each(["before native switch", "after native switch", "native no-op", "receiver write outage"])("queued message respects the picker: %s", async timing => {
   const x = fixture()
   const history: object[] = []
   Object.assign(x.ctx.session, {context: async () => history})
@@ -960,12 +960,21 @@ test.each(["before native switch", "after native switch", "native no-op"])("queu
   expect(x.info.model.id).toBe("b")
   if (timing === "native no-op") await select("p/a")
   await x.teamMessage.execute({to: "worker", text: "hello"}, {sessionID: "lead"})
-  if (timing === "before native switch") await select("p/c")
+  if (timing === "before native switch" || timing === "receiver write outage") await select("p/c")
   await select("p/a")
   if (timing === "after native switch") await select("p/c")
+  let failures = 0
+  if (timing === "receiver write outage") {
+    const set = x.ctx.storage.set
+    x.ctx.storage.set = async (k, v) => {
+      if (k.startsWith("runtime-member-release-")) { failures++; throw Error("offline") }
+      return set(k, v)
+    }
+  }
   await x.hooks.get("prompt")!({sessionID: "child", delivery: "queue", prompt: {text: "[Team message from lead]: hello"}})
   expect(x.info.model.id).toBe(timing === "native no-op" ? "a" : "c")
   expect(x.runtime.snapshot("child")).toBeUndefined()
+  if (timing === "receiver write outage") expect(failures).toBe(2)
 })
 
 test("lost deliveries expire and are pruned on restart without storing the message", async () => {
