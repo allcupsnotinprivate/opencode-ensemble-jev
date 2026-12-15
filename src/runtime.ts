@@ -522,13 +522,17 @@ export class ModelRuntime {
     if (unmanaged) return { from, target: unmanaged }
   }
 
-  private fencePrefix(session: string, text: string, model: string) {
-    return `runtime-delivery-v1-${hash(key(session, JSON.stringify([text, canonical(model)])))}-`
+  private modelReceipts(session: string, model: string) {
+    return `runtime-delivery-v1-${hash(key(session, canonical(model)))}-`
   }
 
-  private async lastSelection(sessionID: string) {
+  private fencePrefix(session: string, text: string, model: string) {
+    return this.modelReceipts(session, model) + hash(key(session, text)) + "-"
+  }
+
+  private async selections(sessionID: string) {
     const history = await this.ctx.session.context({ sessionID })
-    return history.findLast(message => message.type === "model-switched")
+    return history.filter(message => message.type === "model-switched")
   }
 
   private async pruneReceipts() {
@@ -553,7 +557,7 @@ export class ModelRuntime {
     // A native no-op leaves no transition. Bookmark the last selection so an
     // older picker event cannot be mistaken for this delivery's switch.
     await this.pruneReceipts().catch(() => {})
-    const afterSwitch = await this.lastSelection(binding.session).then(m => m?.id ?? null, () => undefined)
+    const afterSwitch = await this.selections(binding.session).then(history => history.at(-1)?.id ?? null, () => undefined)
     try { await this.ctx.storage.set(fence, { ...binding, expires: Date.now() + receiptTTL, ...(afterSwitch !== undefined ? { afterSwitch } : {}) }) }
     catch { return dispatch() } // Optional correlation must not suppress the native send.
     try {
@@ -571,25 +575,57 @@ export class ModelRuntime {
   // Ensemble's executor acknowledges a send before its native switchModel
   // finishes. Its next operation is the queued prompt. Reconcile *there*,
   // across instances, rather than treating the executor's return as a fence.
-  private async pendingReceipt(prefix: string) {
+  private async pendingReceipt(prefix: string, accepts = (_key: string, _value: z.infer<typeof receipt>) => true) {
     let after: string | undefined
     do {
       const page = await this.ctx.storage.scan({ prefix, after, limit: 16 })
       for (const entry of page.entries) {
         const binding = receipt.safeParse(entry.value).data
-        if (binding && binding.expires > Date.now()) return {key: entry.key, binding}
-        await this.ctx.storage.remove(entry.key).catch(() => {})
+        if (binding && binding.expires > Date.now()) {
+          if (accepts(entry.key, binding)) return {key: entry.key, binding}
+        } else await this.ctx.storage.remove(entry.key).catch(() => {})
       }
       after = page.next
     } while (after)
   }
 
+  // Two detached native switches can both land before the first prompt. In
+  // C -> A -> B, "previous: A" is not a picker choice if an outstanding A
+  // send covers that transition. Trace back one transition per distinct send;
+  // never infer provenance just because a model appeared earlier in history.
+  private async displacedSelection(binding: Binding, history: Awaited<ReturnType<ModelRuntime["selections"]>>,
+    expected: string | undefined, released: number) {
+    const previous = history.at(-1)?.previous
+    if (!previous) return
+    let displaced = format(previous)
+    const used = new Set<string>()
+    const positions = new Map(history.map((m, i) => [m.id, i]))
+    for (let i = history.length - 2; i >= 0 && (!expected || !sameModel(displaced, expected)); i--) {
+      const step = history[i]
+      if (!step.previous || step.time.created < released || !sameModel(format(step.model), displaced)) break
+      const send = await this.pendingReceipt(this.modelReceipts(binding.session, displaced), (key, r) =>
+        !used.has(key) && r.generation === binding.generation && r.session === binding.session &&
+        (r.afterSwitch === null || (r.afterSwitch !== undefined && (positions.get(r.afterSwitch) ?? Infinity) < i)),
+      ).catch(() => undefined)
+      if (!send) break
+      used.add(send.key)
+      displaced = format(step.previous)
+    }
+    return displaced
+  }
+
   private async reconcileDelivery(session: string, text: string, model: string) {
-    const entry = await this.pendingReceipt(this.fencePrefix(session, text, model)).catch(() => undefined)
+    let entry = await this.pendingReceipt(this.fencePrefix(session, text, model)).catch(() => undefined)
+    if (!entry) {
+      // An in-flight send can survive reloading a version without the model index.
+      const legacy = `runtime-delivery-v1-${hash(key(session, JSON.stringify([text, canonical(model)])))}-`
+      entry = await this.pendingReceipt(legacy).catch(() => undefined)
+    }
     if (!entry) return
     const { binding } = entry
     if (binding.session !== session || !sameModel(binding.model, model)) return
-    const last = binding.afterSwitch === undefined ? undefined : await this.lastSelection(session).catch(() => undefined)
+    const history = binding.afterSwitch === undefined ? [] : await this.selections(session).catch(() => [])
+    const last = history.at(-1)
     const release = await this.releaseFor(binding)
     if (release === null) return
     await this.ctx.storage.remove(entry.key).catch(() => {})
@@ -602,11 +638,11 @@ export class ModelRuntime {
     }
     if (last?.previous && sameModel(format(last.model), model) &&
         (!release || last.time.created >= release.released)) {
-      const displaced = format(last.previous)
       if (!release && await this.changing(binding.scope, binding.name)) return
       const state = release ? undefined : await this.sessionState(session)
       const expected = release?.model ?? state?.model
-      if ((!state || state.generation === binding.generation) &&
+      const displaced = await this.displacedSelection(binding, history, expected, release?.released ?? 0)
+      if (displaced && (!state || state.generation === binding.generation) &&
           (!expected || !sameModel(displaced, expected))) {
         if (!(await stillSelected())) return
         if (state) await this.clear(state)

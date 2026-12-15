@@ -13,7 +13,8 @@ const failover404 = process.argv.includes("--failover-404")
 const partialModelChange = process.argv.includes("--partial-model-change")
 const releaseFault = process.argv.includes("--release-write-failure")
 const manualDelivery = process.argv.includes("--manual-delivery")
-const delayedDelivery = manualDelivery || process.argv.includes("--delayed-delivery")
+const overlapDelivery = process.argv.includes("--overlap-delivery")
+const delayedDelivery = overlapDelivery || manualDelivery || process.argv.includes("--delayed-delivery")
 const explicitChange =
   process.argv.includes("--explicit-model-change") || partialModelChange || releaseFault || delayedDelivery
 const peerDelivery = process.argv.includes("--peer-delivery")
@@ -62,6 +63,8 @@ else if (explicitChange)
       ? 'return await tools.team_message({to:"second",model:"fixture/fast",text:"",force:true})'
       : 'return await tools.team_message({to:"second",model:"fixture/balanced",text:"",force:true})',
   )
+if (overlapDelivery)
+  steps.splice(6, 0, 'return await tools.team_message({to:"second",model:"fixture/probed",text:"Check overlapping delivery.",force:true})')
 steps.push('return await tools.team_merge({member:"first"})')
 if (rotation) {
   steps[1] =
@@ -96,6 +99,10 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(req) {
+    if (overlapDelivery && new URL(req.url).pathname === "/gate/second-turn") {
+      await followupModel.promise
+      return new Response("resume")
+    }
     if (delayedDelivery && new URL(req.url).pathname === "/gate") {
       delayedSwitches++
       await laterUpdate.promise
@@ -107,8 +114,9 @@ const server = Bun.serve({
       messages?: unknown
     }
     const primary = body.tools?.some((t) => t.function.name === "execute")
-    if (delayedDelivery && primary && body.model !== "lead" &&
-        JSON.stringify(body.messages).includes("[Team message from lead]: Check detached delivery."))
+    const deliveryText = `[Team message from lead]: Check ${overlapDelivery ? "overlapping" : "detached"} delivery.`
+    if (delayedDelivery && primary && body.model !== "lead" && Array.isArray(body.messages) &&
+        body.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(deliveryText)))
       followupModel.resolve(body.model)
     if (peerDelivery && primary && body.model === "fast-b" && !childSteps.has("fast-b")) {
       fallbackStarted.resolve()
@@ -345,6 +353,7 @@ try {
     XDG_STATE_HOME: join(root, "state"),
     ...(delayedDelivery ? { JEV_FIXTURE_GATE: `${server.url}gate` } : {}),
     ...(manualDelivery ? { JEV_FIXTURE_MANUAL: "probed" } : {}),
+    ...(overlapDelivery ? { JEV_FIXTURE_OVERLAP: "1" } : {}),
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "user.name",
