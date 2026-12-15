@@ -744,7 +744,8 @@ export class ModelRuntime {
         return // No alternate: retain the native model-resolution error.
       }
       const previousModel = state.model
-      if (!(await this.switchManaged(state, next.model))) return
+      // Catalog lookup can outlive a picker change, just as on the retry path.
+      if (!(await this.switchManaged(state, next.model, true))) return
       state.model = next.model
       state.attempted.push(next.model)
       await this.persist(e.sessionID, state)
