@@ -25,3 +25,4 @@ jobs:
       - run: bun run e2e --peer-delivery
       - run: bun run e2e --delayed-delivery
       - run: bun run e2e --manual-delivery
+      - run: bun run e2e --overlap-delivery
