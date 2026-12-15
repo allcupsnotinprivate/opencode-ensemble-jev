@@ -326,14 +326,14 @@ test("catalog fallback at prompt admission respects a picker change during looku
   expect(x.runtime.snapshot("child")).toBeUndefined()
 })
 
-test("an explicit change before the first prompt invalidates pending registration", async () => {
-  const { runtime, hooks, switches, teamMessage } = fixture()
-  await runtime.register("lead", "worker", decision())
-  await runtime.setup()
-  await teamMessage.execute(
-    { to: "worker", model: "p/a" },
-    { sessionID: "lead" },
-  )
+test.each(["user", "fallback"] as const)("first worktree prompt honors the latest pre-admission choice (%s spawn)", async source => {
+  const lead = fixture(), {runtime, hooks, switches, ctx} = fixture()
+  ctx.storage = lead.ctx.storage
+  await lead.runtime.setup()
+  await lead.runtime.register("lead", "worker", decision(source))
+  for (const model of ["p/b", "p/c"])
+    await lead.teamMessage.execute({to:"worker", model}, {sessionID:"lead"})
+  await runtime.setup() // new child instance, no local pending state
   await hooks.get("prompt")!({
     sessionID: "child",
     prompt: { text: 'You are "worker"\nYour task:\nDocumentation' },
@@ -341,13 +341,13 @@ test("an explicit change before the first prompt invalidates pending registratio
   expect(runtime.snapshot("child")).toBeUndefined()
   const event: any = {
     sessionID: "child",
-    model: model("p/a"),
+    model: model("p/c"),
     error: { type: "provider.internal", message: "down", status: 503 },
     decision: { retry: false },
   }
   await hooks.get("retry")!(event)
   expect(event.decision).toEqual({ retry: false })
-  expect(switches).toEqual([])
+  expect(switches).toEqual(["p/c"])
 })
 
 test("a new registration is not blocked by the previous member's release", async () => {

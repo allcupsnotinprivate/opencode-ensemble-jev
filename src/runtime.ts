@@ -202,11 +202,15 @@ export class ModelRuntime {
     await this.ctx.storage.set(this.participantKey(child), {
       scope: parent, name,
     }).catch(() => {})
-    if (pending.managed === false) {
+    const binding = { scope: parent, name, session: child, generation: pending.generation }
+    const early = await this.releaseFor(binding)
+    if (pending.managed === false || early) {
       await this.ctx.storage.set(this.memberKey(parent, name), {
-        scope: parent, name, session: child, generation: pending.generation, model: pending.model,
+        ...binding, model: early?.model ?? pending.model,
       }).catch(() => {})
       await this.cancel(parent, name)
+      const release = await this.releaseFor(binding)
+      if (release) await this.applyRelease(binding, release)
       return
     }
     const state: State = {
@@ -458,7 +462,7 @@ export class ModelRuntime {
     }
     // A second explicit change still belongs to the released generation,
     // even though clear() removed its managed-state records.
-    const session =
+    let session =
       !generation || generation === previous?.generation
         ? previous?.session
         : undefined
@@ -466,6 +470,15 @@ export class ModelRuntime {
     if (generation) await this.publishRelease(scope, name, {
       released: Date.now(), generation, model, ...(session ? { session } : {}),
     })
+    if (generation && !session) {
+      // The spawn can already have returned while its initial prompt has not
+      // yet run. Leave pending for take(); if it bound during our write,
+      // complete the other half of the handoff here.
+      const bound = identity.safeParse(await this.ctx.storage.get(this.memberKey(scope, name))).data
+      if (!bound || bound.generation !== generation) return
+      session = bound.session
+      await this.publishRelease(scope, name, { released: Date.now(), generation, session, model })
+    }
     await this.cancel(scope, name)
     if (session && generation) return { scope, name, session, generation }
   }
@@ -499,9 +512,10 @@ export class ModelRuntime {
     const binding = identity.safeParse(member).data
     const explicit = releaseState.safeParse(release).data
     const from = peer?.name ?? "lead"
-    if (explicit?.model && explicit.session && explicit.generation &&
+    const session = explicit?.session ?? binding?.session
+    if (explicit?.model && session && explicit.generation &&
         (!binding || explicit.generation === binding.generation))
-      return { from, target: { scope, name, model: explicit.model, session: explicit.session, generation: explicit.generation } }
+      return { from, target: { scope, name, model: explicit.model, session, generation: explicit.generation } }
     const managed = runtimeState.safeParse(member).data
     if (managed && binding) return { from, target: { ...binding, model: managed.attempted[0] } }
     const unmanaged = deliveryFence.safeParse(member).data
@@ -693,7 +707,7 @@ export class ModelRuntime {
         const match = /^You are "([^"]+)"[\s\S]*\nYour task:\n/.exec(
           e.prompt.text,
         )
-        if (match && !(await this.changing(info.parentID, match[1]))) {
+        if (match) {
           await this.take(e.sessionID, info.parentID, match[1])
           state = await this.sessionState(e.sessionID)
         }
