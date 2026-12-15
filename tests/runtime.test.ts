@@ -311,6 +311,21 @@ test.each(["p/a", "p/b"])(
   },
 )
 
+test("catalog fallback at prompt admission respects a picker change during lookup", async () => {
+  const x = fixture()
+  await x.runtime.setup()
+  await x.runtime.register("lead", "worker", decision())
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<string[]>()
+  x.r.available = () => { started.resolve(); return finish.promise }
+  const admission = x.hooks.get("prompt")!({sessionID:"child", prompt:{text:'You are "worker"\nYour task:\nDocs'}})
+  await started.promise
+  await x.ctx.session.switchModel({model: model("p/c")})
+  finish.resolve(["p/b", "p/c"])
+  await admission
+  expect(x.switches).toEqual(["p/c"])
+  expect(x.runtime.snapshot("child")).toBeUndefined()
+})
+
 test("an explicit change before the first prompt invalidates pending registration", async () => {
   const { runtime, hooks, switches, teamMessage } = fixture()
   await runtime.register("lead", "worker", decision())
