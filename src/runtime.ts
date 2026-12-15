@@ -393,7 +393,12 @@ export class ModelRuntime {
     }
     this.sessions.delete(session)
     this.requests.delete(session)
-    await this.publishRelease(scope, name, release)
+    // An explicit command must report a failed commit. Observing the host's
+    // selection is different: local teardown must finish and the native
+    // prompt must be admitted even when a release index is unavailable.
+    await this.publishRelease(scope, name, release).catch(error => {
+      if (model !== undefined) throw error
+    })
     await Promise.allSettled([
       this.ctx.storage.remove(this.stateKey(session)),
       // Releasing failover does not retire the teammate. Keep the address
@@ -407,10 +412,12 @@ export class ModelRuntime {
     if (release.session) keys.push(this.releaseKey(release.session))
     // Both indexes must survive handoff and name reuse. Attempt independently
     // and repair a transient failure before acknowledging the explicit change.
-    await Promise.all(keys.map(async k => {
+    const writes = await Promise.allSettled(keys.map(async k => {
       try { await this.ctx.storage.set(k, release) }
       catch { await this.ctx.storage.set(k, release) }
     }))
+    const failure = writes.find(write => write.status === "rejected")
+    if (failure) throw failure.reason
   }
 
   private async releaseMember(scope: string, name: string, model: string) {
